@@ -5,6 +5,7 @@ Every function either returns a cleaned value or raises ValueError with a
 message that can be shown to the user.
 """
 
+import re
 from datetime import date, datetime
 
 OPENING_HOUR = 8         # first appointment starts at 08:00
@@ -132,3 +133,32 @@ def validate_concern(concern):
 def validate_search_text(search_text):
     """Text to search for (required)."""
     return validate_required(search_text, "Search text")
+
+
+# Pesos with optional thousands commas and up to two decimal places:
+# 1500  1,500  1500.5  1,500.50  0.01   (English digits only)
+MONEY_PATTERN = re.compile(r"([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.([0-9]{1,2}))?")
+
+# The largest whole number SQLite can store (a storage limit, not a money rule).
+LARGEST_STORABLE_NUMBER = 2 ** 63 - 1
+
+
+def validate_money_centavos(amount_text, field_name="Amount"):
+    """
+    A peso amount greater than zero, returned as whole centavos (an int)
+    without using floating-point numbers: '1,500.50' -> 150050, '0.5' -> 50.
+    field_name is used in the messages, e.g. 'Fee is required.'
+    """
+    text = validate_required(amount_text, field_name)
+    match = MONEY_PATTERN.fullmatch(text)
+    if match is None:
+        raise ValueError(field_name + " must be an amount in pesos with at most two "
+                         "decimal places (example: 1500 or 1,500.50).")
+    pesos = int(match.group(1).replace(",", ""))
+    centavos = int((match.group(2) or "").ljust(2, "0"))
+    total = pesos * 100 + centavos
+    if total <= 0:
+        raise ValueError(field_name + " must be greater than zero.")
+    if total > LARGEST_STORABLE_NUMBER:
+        raise ValueError(field_name + " is too large to be saved.")
+    return total
