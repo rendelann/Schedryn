@@ -399,6 +399,9 @@ class StatusTests(AppointmentTestCase):
             "INSERT INTO transactions (appointment_id, amount_centavos, receipt_number, "
             "payment_method, payment_date) VALUES (?, 50000, 'OR-0001', 'Cash', "
             "'2026-12-02 10:30:00')", (self.appointment_id,))
+        self.assertEqual(
+            appointment_manager.cancellation_block_reason(self.connection, self.appointment_id),
+            "This appointment has a recorded payment and cannot be cancelled.")
         self.assert_change_refused("cancel", "Confirmed")
 
     def test_appointment_with_a_notarial_entry_cannot_be_cancelled(self):
@@ -408,7 +411,17 @@ class StatusTests(AppointmentTestCase):
             "principal_addresses, personally_known, fee_centavos, place, appointment_id) "
             "VALUES ('1', 1, 1, 2026, '2026-12-01', '10:00', 'Jurat', 'Affidavit of Loss', "
             "'Ana Cruz', 'Quezon City', 1, 30000, 'Quezon City', ?)", (self.appointment_id,))
+        self.assertEqual(
+            appointment_manager.cancellation_block_reason(self.connection, self.appointment_id),
+            "This appointment is linked to a notarial register entry and cannot be cancelled.")
         self.assert_change_refused("cancel", "Pending")
+
+    def test_unlinked_unpaid_appointment_has_no_cancellation_block(self):
+        self.assertIsNone(
+            appointment_manager.cancellation_block_reason(self.connection, self.appointment_id))
+        self.change("cancel")
+        self.assertEqual(appointment_manager.get_appointment(
+            self.connection, self.appointment_id)["status"], "Cancelled")
 
     def test_missing_appointment_raises_value_error(self):
         for action in ["confirm", "complete", "cancel"]:

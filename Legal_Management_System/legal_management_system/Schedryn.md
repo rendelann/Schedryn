@@ -1,7 +1,34 @@
-# Schedryn — System Flow, Architecture and Design System
+# Schedryn — Project Overview, System Flow, Architecture and Design System
 
 **System:** Schedryn — Law Office Appointment and Legal Fee Management System
-**Platform:** Python 3 desktop application (Tkinter + ttk, SQLite)
+**Platform:** Python desktop application (PyQt6, SQLite)
+
+---
+
+## Overview
+
+Schedryn is a desktop program for a single-lawyer law office. It keeps the office's
+clients, legal services, appointments, legal fee payments and notarial register in one
+SQLite database, and shows them in one PyQt6 window.
+
+| Item | What is used |
+|---|---|
+| Language | Python 3 (developed and tested with Python 3.14, 64-bit, on Windows 11) |
+| Window (GUI) | PyQt6 6.12.1 (Qt 6.12) — the only third-party package |
+| Database | SQLite, through Python's built-in `sqlite3` module: `data/schedryn.db` |
+| Tests | Python's built-in `unittest` (11 test files) |
+
+What the program does:
+
+- **Dashboard:** today's appointments and the number of Pending and Confirmed appointments.
+- **Clients:** add, edit and search clients; see each client's appointment history.
+- **Legal Services:** add and edit services with their fee and duration; activate and deactivate them.
+- **Appointments:** book, search, confirm, complete, cancel and reschedule, with office-hours, overlap and conflict-of-interest checks.
+- **Transaction Management:** record legal fee payments against an appointment, see its balance and payment status, and search the payment history.
+- **Notarial Register:** record permanent notarial entries and link them to appointments.
+
+Not part of the program: there is no login or user accounts screen, no reports, no
+printed or saved receipts, and no editing or deleting of payments or notarial entries.
 
 ---
 
@@ -10,6 +37,8 @@
 1. [System Flow](#1-system-flow)
 2. [Architectural Structure](#2-architectural-structure)
 3. [Design System](#3-design-system)
+4. [The Application, Section by Section](#4-the-application-section-by-section)
+5. [Installing, Launching and Testing](#5-installing-launching-and-testing)
 
 ---
 
@@ -18,67 +47,73 @@
 ## 1.1 Overall Flow
 
 ```text
-              ┌──────────────────┐
-              │   python main.py │
-              └────────┬─────────┘
+            ┌─────────────────────┐
+            │   python main.py    │
+            └──────────┬──────────┘
                        ▼
-          ┌─────────────────────────┐
-          │ Prepare the database     │  create the 6 tables if they
-          │ (database.py)            │  do not exist yet
-          └────────────┬────────────┘
+          ┌──────────────────────────┐
+          │ Create the Qt application │  (one QApplication, one event loop)
+          └────────────┬─────────────┘
                        ▼
-               ◇ Database opened? ◇── No ──► [Show error message] ──► END
-                       │ Yes
+          ┌──────────────────────────┐
+          │ Prepare the database      │  create the tables, indexes and
+          │ (database.init_db)        │  triggers if they do not exist yet
+          └────────────┬─────────────┘
                        ▼
-               ◇ Account exists? ◇
-                 │ No          │ Yes
-                 ▼             ▼
-        [Create Account]   [Log In] ── 5 wrong tries ──► program closes
-                 │             │
-                 └──────┬──────┘
-                        ▼
+          ┌──────────────────────────┐
+          │ Open ONE connection;      │  the 8 starting legal services are
+          │ add starting services     │  added only to an empty services table
+          └────────────┬─────────────┘
+                       ▼
+             ◇ Database ready? ◇── No ──► [Error message; details in
+                       │ Yes                data/error_log.txt] ──► END
+                       ▼
+          ┌──────────────────────────┐
+          │ Build the window          │── fails ──► [Error message] ──► END
+          │ (gui_qt.SchedrynApp)      │
+          └────────────┬─────────────┘
+                       ▼
                ┌────────────────┐
-               │   DASHBOARD    │◄───────────────────────────┐
-               └───────┬────────┘                            │
-                       ▼  (sidebar menu)                     │
-    ┌──────────────────┼───────────────────┬───────────────┐ │
-    ▼                  ▼                   ▼               ▼ │
- APPOINTMENT       TRANSACTION          REPORTS        ACCOUNT│
- MANAGEMENT        MANAGEMENT                          Change │
- • Appointments    • Record payment     • Collections  password│
- • Clients         • Payment summary    • Unpaid fees  Log out │
- • Legal Services  • Payment history    • Client       Exit    │
- • Notarial        • Save receipt         summary             │
-   Register                             • Notarial acts       │
-    │                  │                   │                  │
-    └──────────────────┴───────────────────┴──────────────────┘
-                 every page can return to the Dashboard
+               │   DASHBOARD    │◄─────────────────────────────┐
+               └───────┬────────┘                              │
+                       ▼  (sidebar menu)                       │
+          ┌────────────┴─────────────┬─────────────────────┐   │
+          ▼                          ▼                     ▼   │
+   APPOINTMENT MANAGEMENT     TRANSACTION MANAGEMENT      EXIT  │
+   • Appointments             • Payment summary           ◇ Yes/No ◇
+   • Clients                  • Record payment              │ Yes
+   • Legal Services           • Payment history             ▼
+   • Notarial Register                                 window closes,
+          │                          │                 connection closed
+          └──────────────────────────┴─────────────────────────┘
+                     every page can return to the Dashboard
 ```
 
 ## 1.2 How One Action Travels Through the System
 
-Every button follows the same path. The screen never touches the database directly.
+Every button follows the same path. The window never touches the database directly.
 
 ```text
  USER types and clicks
         │
         ▼
- gui.py ───────────── reads the form fields (.get())
+ gui_qt.py ────────── reads the form fields; calls SchedrynApp.run_action()
         │
         ▼
  Manager module ───── e.g. appointment_manager.create_appointment()
-        │   ├── validators.py ─── checks the input (date, time, phone, money…)
-        │   ├── business rules ── overlap, conflict of interest, balance…
-        │   └── database.py ───── opens a connection (foreign keys ON)
+        │   ├── validators.py ─── checks the input (date, time, money…)
+        │   ├── business rules ── office hours, overlap, conflict of interest, balance…
+        │   └── database.py ───── write_transaction() (BEGIN IMMEDIATE … COMMIT)
         │
         ▼
- SQLite database ──── saves inside one locked transaction (BEGIN IMMEDIATE)
+ SQLite database ──── saves inside one locked transaction
         │
         ▼
  Result goes back up:
-   success → gui.py refreshes the table and shows a message in the status bar
-   rule broken (ValueError) → gui.py shows a warning; nothing is saved
-   database problem (sqlite3.Error) → gui.py shows an error; nothing is saved
+   success → the page reloads its table and the status bar says what was done
+   rule broken (ValueError) → warning "Please check your input"; nothing is saved
+   database problem (sqlite3.Error) → error "Database error"; nothing is saved;
+                                      details written to data/error_log.txt
 ```
 
 ## 1.3 Booking an Appointment
@@ -86,61 +121,67 @@ Every button follows the same path. The screen never touches the database direct
 ```text
  START
    ▼
- Select CLIENT and LEGAL SERVICE
+ Choose CLIENT and LEGAL SERVICE (only active services are listed)
    ▼
  Enter LEGAL MATTER (required) and ADVERSE PARTY (optional)
    ▼
- Enter DATE (YYYY-MM-DD) and START TIME (HH:MM)
+ Enter DATE (YYYY-MM-DD) and START TIME (24-hour HH:MM)
    ▼
- ◇ Conflict of interest? ◇── Yes ─► Warning: adverse party is a client,
-   │ No                              or this client was an adverse party
-   │                                 ◇ Lawyer proceeds? ◇── No ─► STOP
+ ◇ Conflict of interest? ◇── Yes ─► Warning listing each match:
+   │ No                              the adverse party has the name of a client, or
+   │                                 this client was an adverse party before
+   │                                 ◇ Book anyway? ◇── No ─► STOP (nothing saved)
    │                                        │ Yes
    │                                        ▼
    │                              conflict check = "Acknowledged"
    ▼ conflict check = "Clear"               │
    ◄────────────────────────────────────────┘
    ▼
- Validate: real date, valid time, client exists, service active
+ Validate: real date, not in the past, valid time, client exists, service active
    ▼
  End time = start time + service duration
    ▼
- ◇ Ends after midnight? ◇── Yes ─► "Overnight appointments are not supported" ─► STOP
+ ◇ Starts before 08:00 or ends after 17:00? ◇── Yes ─► refused ─► STOP
    │ No
    ▼
  ◇ Overlaps a Pending or Confirmed appointment? ◇── Yes ─► "Time slot already taken" ─► STOP
-   │ No   (back-to-back is allowed; cancelled slots are free)
+   │ No   (back-to-back is allowed; cancelled and completed slots are free)
    ▼
- Create reference APT-YYYYMMDD-NNNN
+ Create reference APT-YYYYMMDD-NNNN (booking date, numbered from 0001 each day)
    ▼
- Save with status "Pending", fee and duration copied from the service
+ Save with status "Pending"; the service's fee and duration are copied in
    ▼
  Show "Appointment booked" ─► END
 ```
+
+The manager checks for conflicts again when saving, so a conflict that appears between
+the warning and the save is still refused.
 
 ## 1.4 Recording a Legal Fee Payment
 
 ```text
  START
    ▼
- Select APPOINTMENT ─► the summary shows professional fee, total paid,
-   ▼                   balance, payment status, appointment status
+ Choose an APPOINTMENT (cancelled ones are not listed) ─► the summary shows
+   ▼    reference, client, service, appointment status, fee, total paid,
+   ▼    balance and payment status
+ ◇ Fully paid? ◇── Yes ─► Record Payment is greyed out ─► END
+   ▼ No
  Enter AMOUNT, choose METHOD (Cash, Check, Bank Transfer, E-Wallet),
  enter OR NUMBER and optional notes
    ▼
- ◇ Amount valid and above zero? ◇── No ─► error ─► STOP
+ ◇ Amount a valid peso amount above zero? ◇── No ─► warning ─► STOP
    ▼ Yes
- ◇ OR number filled in and never used before? ◇── No ─► error ─► STOP
+ Confirm: amount, method, OR number, balance before the payment,
+          "A saved payment cannot be edited or deleted."
    ▼ Yes
- ◇ Appointment cancelled? ◇── Yes ─► error ─► STOP
-   ▼ No
- ◇ Amount more than the balance? ◇── Yes ─► error ─► STOP
-   ▼ No
- Save payment
+ ◇ OR number valid and never used before? ◇── No ─► warning ─► STOP
+ ◇ Appointment cancelled?                 ◇── Yes ─► warning ─► STOP
+ ◇ Amount more than the balance?          ◇── Yes ─► warning ─► STOP
    ▼
- Recalculate: total paid, balance, payment status
+ Save the payment, dated now
    ▼
- Offer to save an Acknowledgment Receipt (text file)
+ Recalculate total paid, balance and payment status; show "Payment recorded"
    ▼
  END
 ```
@@ -150,43 +191,39 @@ Every button follows the same path. The screen never touches the database direct
 ```text
  START
    ▼
- Enter Book No. / Series ─► [Next Doc. No.] suggests the next number
+ Enter Book No. and Series ─► [Next Doc. No.] suggests the next number (nothing saved)
    ▼
- Enter Page No., Doc. No., date, time, notarial act, document title,
- principals' names and addresses, identity (personally known OR competent
- evidence), witnesses, fee, place, linked appointment, remarks
+ Enter Page No., Doc. No., date, time, notarial act, document title, principals'
+ names and addresses, identity (personally known and/or evidence of identity),
+ witnesses, notarial fee, place, linked appointment (optional), remarks
    ▼
- Confirm: "Entries cannot be changed or deleted afterwards"
-   ▼
- ◇ Doc. No. already used in this Book and Series? ◇── Yes ─► error ─► STOP
- ◇ Date in the future or outside the Series year? ◇── Yes ─► error ─► STOP
- ◇ No ID evidence and not personally known?       ◇── Yes ─► error ─► STOP
- ◇ Linked appointment missing or cancelled?       ◇── Yes ─► error ─► STOP
+ Confirm: "Notarial register entries are permanent. Once saved, they cannot be
+          edited or deleted. Do you want to continue?"
+   ▼ Yes
+ ◇ Doc. No. already used in this Book and Series?   ◇── Yes ─► warning ─► STOP
+ ◇ Date in the future, or outside the Series year?  ◇── Yes ─► warning ─► STOP
+ ◇ Not personally known and no evidence of identity? ◇── Yes ─► warning ─► STOP
+ ◇ Act is "Other" and no remarks?                    ◇── Yes ─► warning ─► STOP
+ ◇ Linked appointment missing or cancelled?         ◇── Yes ─► warning ─► STOP
    ▼ all No
- Save entry (permanent: the database blocks any change or deletion)
+ Save the entry (permanent: the database refuses any change or deletion)
+   ▼
+ Form cleared for the next entry; Book No. and Series are kept
    ▼
  END
 ```
 
-## 1.6 Logging In
+## 1.6 Managing Clients and Legal Services
 
 ```text
- START ─► ◇ Account exists? ◇
-            │ No                                  │ Yes
-            ▼                                     ▼
-   Enter username, password,             Enter username and password
-   confirm password                               ▼
-            ▼                             ◇ Correct? ◇── Yes ─► Dashboard
-   ◇ Username 3–30 chars?    ◇                    │ No
-   ◇ Password 8+ chars,      ◇                    ▼
-   ◇ letter and number?      ◇           attempts = attempts + 1
-   ◇ Passwords match?        ◇                    ▼
-            │ all Yes                    ◇ attempts = 5? ◇── Yes ─► program closes
-            ▼                                     │ No
-   Salt + hash the password                       ▼
-   (PBKDF2-SHA256), save                 "Incorrect… N attempt(s) left"
-            ▼
-        Dashboard
+ New record:  fill the form ─► [Add] ─► saved ─► the saved record stays open for editing
+ Edit record: click its row ─► form shows it ─► [Save Changes] ─► saved
+                                │
+                                └─ while editing: Add is greyed out (the open record
+                                   cannot be added twice); [Cancel Edit] empties the
+                                   form and discards unsaved changes
+ Legal service only: [Deactivate] hides it from booking; [Activate] offers it again.
+ Clients and services are never deleted.
 ```
 
 ## 1.7 Status Lifecycles
@@ -196,15 +233,21 @@ Every button follows the same path. The screen never touches the database direct
 ```text
               ┌──────────── Cancel ────────────┐
               │                                ▼
-  [Pending] ──┴── Confirm ──► [Confirmed] ──┬──► [Cancelled]   (slot freed;
-                                            │                   no payments)
+  [Pending] ──┴── Confirm ──► [Confirmed] ──┬──► [Cancelled]   (slot freed)
+                                            │
                                             └── Complete ──► [Completed]
 
   Completed and Cancelled are final: no further changes.
   Only Pending and Confirmed appointments block a time slot and can be rescheduled.
+  An appointment with a recorded payment, or linked to a notarial register entry,
+  cannot be cancelled.
 ```
 
-**Payment status** (calculated automatically, never typed):
+After **Confirm**, the program offers to record a payment. Choosing Yes opens Transaction
+Management with that appointment already chosen; nothing is paid until the lawyer saves
+a payment there. If the fee is already fully paid, no payment is offered.
+
+**Payment status** (calculated automatically, never typed or stored):
 
 | Total paid | Payment status |
 |---|---|
@@ -212,7 +255,8 @@ Every button follows the same path. The screen never touches the database direct
 | More than ₱0, less than the fee | Partially Paid |
 | Equal to the fee | Paid |
 
-Appointment status and payment status are separate: an appointment can be *Confirmed* and *Unpaid* at the same time.
+Appointment status and payment status are separate: an appointment can be *Confirmed*
+and *Unpaid* at the same time.
 
 ---
 
@@ -222,21 +266,21 @@ Appointment status and payment status are separate: an appointment can be *Confi
 
 ```text
 ┌─────────────────────────────────────────────────────────────────┐
-│                       PRESENTATION LAYER                         │
-│  gui.py — LoginWindow, SchedrynApp (sidebar, header, status bar) │
-│  Pages: Dashboard · Appointment Management · Transaction         │
-│         Management · Reports                                     │
+│                  START-UP — main.py                              │
+│  QApplication · open_database() · error messages · clean exit     │
 └───────────────────────────────┬─────────────────────────────────┘
-                                │ calls functions; never runs SQL
+┌───────────────────────────────▼─────────────────────────────────┐
+│                PRESENTATION LAYER — gui_qt.py (PyQt6)            │
+│  SchedrynApp (sidebar, header, status bar, day check)             │
+│  Pages: Dashboard · Appointment Management · Transaction Mgmt     │
+└───────────────────────────────┬─────────────────────────────────┘
+                                │ calls manager functions; never runs SQL
 ┌───────────────────────────────▼─────────────────────────────────┐
 │                     BUSINESS LOGIC LAYER                         │
-│  ┌──────────────── MAIN SYSTEM ────────────────┐                 │
-│  │ auth_manager.py (login)   reports.py         │                 │
-│  └──────────────────────────────────────────────┘                 │
 │  ┌── SUBSYSTEM 1: APPOINTMENT MGMT ──┐ ┌─ SUBSYSTEM 2: TRANSACTION ─┐│
-│  │ service_manager.py                │ │ transaction_manager.py     ││
-│  │ client_manager.py                 │ │ receipt_manager.py         ││
-│  │ appointment_manager.py            │ └────────────────────────────┘│
+│  │ client_manager.py                 │ │ transaction_manager.py     ││
+│  │ service_manager.py                │ └────────────────────────────┘│
+│  │ appointment_manager.py            │                               │
 │  │ notarial_register_manager.py      │                               │
 │  └───────────────────────────────────┘                               │
 └───────────────────────────────┬─────────────────────────────────┘
@@ -246,49 +290,57 @@ Appointment status and payment status are separate: an appointment can be *Confi
 └───────────────────────────────┬─────────────────────────────────┘
 ┌───────────────────────────────▼─────────────────────────────────┐
 │               DATA ACCESS LAYER — database.py                    │
-│   connections (foreign keys ON) · table creation · helpers        │
+│  connections (foreign keys ON) · schema · write_transaction()     │
 └───────────────────────────────┬─────────────────────────────────┘
 ┌───────────────────────────────▼─────────────────────────────────┐
 │                SQLITE DATABASE — data/schedryn.db                │
 └─────────────────────────────────────────────────────────────────┘
-        Generated files: receipts/*.txt  ·  reports/*.txt
+      Error log: data/error_log.txt (written by file_handler.log_error)
 ```
 
 ## 2.2 Modules and Responsibilities
 
 | Part | Module | Responsibility |
 |---|---|---|
-| Main System | `main.py` | Starts the program: prepares the database, opens the window |
-| Main System | `gui.py` | All screens, forms, tables, messages and navigation |
-| Main System | `database.py` | Connections, the six tables, triggers, shared helpers |
-| Main System | `validators.py` | Checks dates, times, phone numbers, e-mail, money, OR numbers |
-| Main System | `auth_manager.py` | Account creation, login, password change |
-| Main System | `reports.py` | Collections, Unpaid Fees, Client Summary, Notarial Acts |
-| Subsystem 1 | `service_manager.py` | Legal services, categories, fees, activation |
-| Subsystem 1 | `client_manager.py` | Client records and appointment history |
-| Subsystem 1 | `appointment_manager.py` | Booking, overlaps, conflict of interest, rescheduling, status |
-| Subsystem 1 | `notarial_register_manager.py` | Permanent notarial register entries |
-| Subsystem 2 | `transaction_manager.py` | Payments, balances, payment status, daily totals |
-| Subsystem 2 | `receipt_manager.py` | Acknowledgment receipts (text files) |
-| Tests | `tests/` (10 files) | Automated tests, run without opening the window |
+| Start-up | `main.py` | Creates the QApplication, prepares and opens the database, builds and runs the window, reports start-up failures, always closes the connection |
+| Presentation | `gui_qt.py` | The PyQt6 window: every page, form, table, dialog and the navigation; no SQL and no business rules |
+| Data access | `database.py` | Connections, the schema (tables, indexes, triggers), schema version, `write_transaction()`, the lists of allowed values, the starting services |
+| Validation | `validators.py` | Shared input checks, including peso amounts converted to whole centavos |
+| Subsystem 1 | `client_manager.py` | Client records: list and search, view, add, update |
+| Subsystem 1 | `service_manager.py` | Legal services: list, add, update, activate, deactivate |
+| Subsystem 1 | `appointment_manager.py` | Booking, office hours, overlaps, conflict of interest, rescheduling, status changes, cancellation rules |
+| Subsystem 1 | `notarial_register_manager.py` | Permanent notarial entries, Doc. No. suggestion, search |
+| Subsystem 2 | `transaction_manager.py` | Payments, balances, payment status, payment history and search |
+| Support | `file_handler.py` | `log_error()`: writes errors and their tracebacks to `data/error_log.txt` |
+| Tests | `tests/` (11 files) | Automated `unittest` tests; each uses a temporary database |
+
+**Earlier console version.** `appointment_system.py`, `transaction_system.py`,
+`services.py`, the JSON/CSV/receipt functions in `file_handler.py`, and a few console-only
+checks in `validators.py` (for example `validate_menu_number`) come from the program's
+first, console-menu version. The desktop program does not use them; they are kept, with
+their tests (`test_appointments.py`, `test_transactions.py`, `test_file_handler.py`), and
+can be retired separately.
 
 ## 2.3 Dependency Rules
 
 ```text
- main.py ──► database.py
-    └──────► gui.py ──► auth_manager, reports,
-                         appointment_system/*, transaction_system/*
-                                  │
-                                  ▼
-                         validators.py ──► (no project imports)
-                         database.py   ──► (no project imports)
+ main.py ──► database.py, file_handler.py, gui_qt.py
+ gui_qt.py ──► client_manager, service_manager, appointment_manager,
+               transaction_manager, notarial_register_manager,
+               database (allowed-value lists only), validators (amount preview only),
+               file_handler (error log)
+ managers ──► validators.py, database.py (and other managers they build on)
+ validators.py ──► (no project imports)
+ database.py   ──► (no project imports)
 ```
 
-1. `gui.py` may call any manager; managers never import `gui.py` or Tkinter.
+1. `gui_qt.py` may call any manager; managers never import `gui_qt.py` or PyQt6.
 2. Only the managers and `database.py` contain SQL.
 3. `database.py` and `validators.py` depend on nothing else in the project.
-4. Both subsystems share one database; they do not call each other's screens.
-5. The Main System joins the subsystems (for example, the dashboard shows appointments from Subsystem 1 with balances from Subsystem 2).
+4. The window repeats no business rule: buttons that cannot apply are greyed out only as
+   a hint, and the manager still decides when saving.
+5. Every manager function takes the open connection as its first argument and returns
+   plain dictionaries.
 
 ## 2.4 Database Design
 
@@ -301,67 +353,109 @@ Appointment status and payment status are separate: an appointment can be *Confi
 │ category     │        │ client_id FK          │        │ amount_centavos  │
 │ price_centavos│       │ service_id FK         │        │ receipt_number   │
 │ duration_min │        │ date, start, end      │        │   (unique)       │
-│ status       │        │ fee + duration        │        │ payment_method   │
-└──────────────┘        │   snapshots           │        │ payment_date     │
-                        │ status                │        └──────────────────┘
-┌──────────────┐        │ legal_matter          │
+│ status       │        │ fee_centavos,         │        │ payment_method   │
+└──────────────┘        │ duration_min (copies) │        │ payment_date     │
+                        │ status                │        │ notes            │
+┌──────────────┐        │ legal_matter          │        └──────────────────┘
 │   clients    │1      *│ adverse_party         │1      *┌──────────────────┐
 │──────────────│────────│ conflict_check        │────────│ notarial_register│
 │ client_id PK │        └──────────────────────┘ (optional)──────────────────│
 │ name         │                                          │ entry_id PK      │
-│ client_type  │        ┌──────────────────────┐          │ doc/page/book no.│
-│ contact      │        │      accounts        │          │ series_year      │
+│ client_type  │        ┌──────────────────────┐          │ book/page/doc no.│
+│ contact      │        │ accounts (not used)  │          │ series_year      │
 │ email        │        │──────────────────────│          │ act, title       │
 │ address      │        │ account_id PK        │          │ principals       │
-└──────────────┘        │ username (unique)    │          │ identity, fee    │
-                        │ password_hash, salt  │          │ appointment_id FK│
-                        └──────────────────────┘          └──────────────────┘
+└──────────────┘        │ username, hash, salt │          │ identity, fee    │
+                        └──────────────────────┘          │ appointment_id FK│
+                                                          └──────────────────┘
 ```
+
+The schema version is 1 (`PRAGMA user_version`). The `accounts` table is part of the
+schema but no screen uses it; the program has no login.
+
+**Allowed values** (one list each in `database.py`, used by both the `CHECK` rules and the
+drop-down lists):
+
+| List | Values |
+|---|---|
+| Client types | Individual · Business / Organization |
+| Service categories | Consultation · Notarial Service · Document Preparation · Document Review · Legal Representation |
+| Payment methods | Cash · Check · Bank Transfer · E-Wallet |
+| Notarial acts | Acknowledgment · Jurat · Oath / Affirmation · Signature Witnessing · Copy Certification · Other |
+| Appointment statuses | Pending · Confirmed · Completed · Cancelled |
+
+**Starting legal services** (added only when the services table is empty): Legal
+Consultation (₱1,500, 60 min), Notarization of a Document (₱300, 15 min), Affidavit
+Preparation (₱1,000, 30 min), Special Power of Attorney (₱1,500, 30 min), Contract Review
+(₱3,000, 60 min), Contract Drafting (₱5,000, 120 min), Deed of Sale Preparation (₱3,500,
+90 min), Court Appearance (₱8,000, 120 min). Changes the lawyer makes are kept on every
+later start.
 
 **Safeguards in the database:**
 
 | Safeguard | Purpose |
 |---|---|
-| Foreign keys with `ON DELETE RESTRICT` | A client, service or appointment in use cannot be deleted |
-| `CHECK` rules | Fees, durations and amounts above zero; only approved statuses, categories, types and methods |
-| `UNIQUE` | Service names, appointment references, OR numbers, usernames, Doc. No. per Book and Series |
+| Foreign keys (switched on for every connection) with `ON DELETE RESTRICT` | A client, service or appointment in use cannot be deleted |
+| `CHECK` rules | Fees, durations and amounts above zero; only the allowed statuses, categories, types, methods and acts |
+| `UNIQUE` | Service names (ignoring letter case), appointment references, OR numbers, Doc. No. per Book and Series |
 | Triggers `stop_notarial_update` / `stop_notarial_delete` | Notarial entries are permanent |
-| Snapshots of fee and duration | Changing a service never changes past appointments |
+| Copies of fee and duration in each appointment | Changing a service never changes past appointments |
 | Money in whole centavos | No decimal rounding errors (₱1,500.50 is stored as 150050) |
-| `BEGIN IMMEDIATE` transactions | The check and the save happen together; two entries cannot slip in at once |
+| `BEGIN IMMEDIATE` transactions | The check and the save happen together; two saves cannot slip in at once |
 
-## 2.5 Error-Handling Model
+## 2.5 Error Handling, Start-up and Shutdown
 
 | Error type | Raised by | What the user sees | Saved? |
 |---|---|---|---|
-| `ValueError` (invalid input or broken rule) | validators, managers | Yellow warning with a plain message | No |
-| `sqlite3.Error` (database problem) | database / managers | Red error with details | No (rolled back) |
-| `OSError` (file problem: receipts, reports) | receipt and report modules | Error message | Record kept; file not created |
-| Database cannot be opened at start | `main.py` | Error window, program stops | — |
+| `ValueError` (invalid input or broken rule) | validators, managers | Warning "Please check your input" with a plain message; the form keeps what was typed | No |
+| `sqlite3.Error` (database problem) | database, managers | Error "Database error" with the details; the traceback is written to `data/error_log.txt` | No (rolled back) |
+| Unexpected error in a button or timer | any code run by the window | Error "Unexpected error"; the traceback is written to the error log; the window keeps running | — |
+| Database cannot be opened or prepared at start | `main.py` | Error message, then the program stops | — |
+| Window cannot be built at start | `main.py` | "Schedryn could not build its window… Your records were not changed." | — |
+
+Every error-log entry starts with the date and time, the error and what the program was
+doing (for example `(while opening the database)`), followed by the full traceback. If the
+log itself cannot be written, the message says so instead of failing silently.
+
+**Start-up** (`main.main()`): create or reuse the one QApplication → `init_db()` → open one
+connection → add the starting services if the table is empty → build `SchedrynApp` →
+show it maximised and run the event loop.
+
+**Shutdown:** the Exit button and the window's own close button both ask "Do you want to
+exit Schedryn?". Choosing No keeps the window open. Choosing Yes stops the day timer and
+closes the window; `main.py` then closes the database connection in a `finally` block, so
+it is closed however the window ends.
+
+**A new day while the window is open:** a timer checks the date just after midnight (and
+at least every five minutes). On a new day it updates the header date, reloads the
+Dashboard if it is open, and says so in the status bar. Between checks it reads only the
+clock, not the database.
 
 ## 2.6 Folder Structure
 
 ```text
-Schedryn/
-├── main.py                     Main System — start here
-├── gui.py                      Presentation layer
-├── database.py                 Data access layer
-├── validators.py               Validation layer
-├── auth_manager.py             Login and passwords
-├── reports.py                  Reports
-├── appointment_system/         Subsystem 1
-│   ├── service_manager.py
-│   ├── client_manager.py
-│   ├── appointment_manager.py
-│   └── notarial_register_manager.py
-├── transaction_system/         Subsystem 2
-│   ├── transaction_manager.py
-│   └── receipt_manager.py
-├── tests/                      Automated tests (10 files)
-├── data/schedryn.db            Database (created on first run)
-├── receipts/                   Saved receipts (created when needed)
-├── reports/                    Saved reports (created when needed)
-└── Schedryn_Project_Plan.md    Project plan
+Schedryn/                                   project root
+├── requirements.txt                        PyQt6==6.12.1
+├── .venv/                                  virtual environment (not in Git)
+└── Legal_Management_System/legal_management_system/
+    ├── main.py                             start here
+    ├── gui_qt.py                           presentation layer (PyQt6)
+    ├── database.py                         data access layer
+    ├── validators.py                       validation layer
+    ├── client_manager.py                   Subsystem 1
+    ├── service_manager.py                  Subsystem 1
+    ├── appointment_manager.py              Subsystem 1
+    ├── notarial_register_manager.py        Subsystem 1
+    ├── transaction_manager.py              Subsystem 2
+    ├── file_handler.py                     error log (plus console-version functions)
+    ├── appointment_system.py               console version (not used by the window)
+    ├── transaction_system.py               console version (not used by the window)
+    ├── services.py                         console version (not used by the window)
+    ├── Schedryn.md                         this document
+    ├── data/
+    │   ├── schedryn.db                     the database (created on first run; not in Git)
+    │   └── error_log.txt                   created only when an error is logged
+    └── tests/                              automated tests (11 files)
 ```
 
 ---
@@ -371,156 +465,297 @@ Schedryn/
 ## 3.1 Design Principles
 
 1. **Professional and calm:** a navy-and-gold palette suited to a law office.
-2. **Clear status at a glance:** colour-coded statuses, always paired with a text label.
-3. **Prevent mistakes before they happen:** checks on every field, confirmations for permanent actions, plain-language messages.
-4. **Fits a laptop:** every screen works on a 1366 × 768 display.
-5. **Consistent:** the same colours, fonts, buttons and tables on every page.
+2. **Clear status at a glance:** colour-coded statuses, always shown with the status word.
+3. **Prevent mistakes before they happen:** hints under fields, Yes/No confirmations for
+   permanent actions, greyed-out buttons for actions that do not apply, plain-language messages.
+4. **Fits a laptop:** every screen works at the minimum window size of 1200 × 680.
+5. **Consistent:** the same colours, fonts, buttons and tables on every page (one Qt style
+   sheet in `gui_qt.style_sheet()`).
 
 ## 3.2 Colour Palette
 
 | Token | Hex | Used for |
 |---|---|---|
-| `NAVY` | `#14213D` | Sidebar, table headings, logo, login brand panel |
-| `NAVY_LIGHT` | `#22335C` | Active sidebar item, dividers |
+| `NAVY` | `#14213D` | Sidebar, table headings, logo calendar, form titles |
+| `NAVY_LIGHT` | `#22335C` | Open page in the sidebar |
 | `NAVY_HOVER` | `#1B2A4B` | Sidebar item under the mouse |
-| `GOLD` | `#C9A227` | Logo "S", active-page marker, today's bar in the chart |
-| `ACCENT` | `#1F4E9C` | Primary buttons, focused text boxes, signed-in user |
-| `ACCENT_DARK` | `#173B77` | Primary button when pressed |
-| `DANGER` | `#C0392B` | "Cancel Appointment" button, Unpaid Legal Fees card |
-| `WHITE` | `#FFFFFF` | Header, cards, tables, text boxes |
+| `GOLD` | `#C9A227` | Logo details and tagline, open-page marker |
+| `ACCENT` | `#1F4E9C` | Primary buttons, selected text box border |
+| `ACCENT_DARK` | `#173B77` | Primary button under the mouse or pressed |
+| `ACCENT_DISABLED` | `#9DB2D6` | Primary button that cannot be used yet |
+| `DANGER` | `#C0392B` | "Cancel Appointment" button, "Unpaid" text |
+| `DANGER_LIGHT` | `#FDECEA` | Danger button under the mouse |
+| `WHITE` | `#FFFFFF` | Header, cards, panels, tables, text boxes |
 | `BACKGROUND` | `#F3F4F8` | Page background |
+| `TAB_GREY` | `#E6E8EF` | Tabs that are not open |
 | `BORDER` | `#D9DDE7` | Card, panel and table borders |
 | `TEXT_DARK` | `#1A202C` | Main text |
 | `TEXT_MUTED` | `#6B7280` | Captions, hints, dates, status bar |
+| `EXIT_TEXT` | `#F5A3A3` | "Exit" in the sidebar |
 
 ## 3.3 Status Colours
 
-| Appointment status | Text colour | Hex |
+| Status | Text colour | Hex |
 |---|---|---|
 | Pending | Amber | `#B7791F` |
 | Confirmed | Blue | `#1F4E9C` |
 | Completed | Green | `#2F855A` |
 | Cancelled | Grey | `#9CA3AF` |
+| Service Active / Inactive | Green / Grey | `#2F855A` / `#9CA3AF` |
+| Payment Unpaid / Partially Paid / Paid | Red / Amber / Green | `#C0392B` / `#B7791F` / `#2F855A` |
 
-The status word is always shown in its own column, so the meaning does not depend on colour alone.
+The status word is always shown in its own column or line, so the meaning does not
+depend on colour alone.
 
 ## 3.4 Typography
 
-**Typeface:** Segoe UI on Windows; the system default elsewhere.
+**Typeface:** Segoe UI on Windows (the system interface font elsewhere). The SCHEDRYN
+wordmark uses the first available serif font of Georgia, Palatino Linotype, Book Antiqua,
+Cambria and Times New Roman.
 
-| Role | Size | Weight | Example |
+| Role | Size (pt) | Weight | Example |
 |---|---:|---|---|
-| Login brand | 20 | Bold | "SCHEDRYN" on the login panel |
-| Card value | 20 | Bold | "₱1,500.00" |
+| Card value | 20 | Bold | "3" on a Dashboard card |
 | Page title | 16 | Bold | "Dashboard" in the header |
-| Login heading | 16 | Bold | "Welcome back" |
-| Greeting | 15 | Bold | "Good afternoon, atty.nat" |
-| Sidebar brand | 14 | Bold | "SCHEDRYN" |
-| Section heading | 11 | Bold | "Today's Schedule" |
-| Form group title | 10 | Bold | "New Appointment" |
-| Body and menu text | 10 | Regular | Form labels, sidebar items |
+| Wordmark | 14 | Bold (serif) | "SCHEDRYN" in the sidebar |
+| Section heading | 11 | Bold | "Today's Schedule", "Payment History" |
+| Form title | 10 | Bold | "New Appointment" |
+| Body, buttons, menu | 10 | Regular | Form labels, sidebar items |
 | Table heading | 9 | Bold | "Legal Matter" |
-| Small text | 9 | Regular | Header date, status bar, lower sidebar buttons |
-| Caption | 8 | Bold | "COLLECTED TODAY" on cards |
-| Hint | 8 | Regular | "Date: YYYY-MM-DD   Time: HH:MM (24-hour)" |
+| Small text | 9 | Regular | Header date, status bar, value captions |
+| Card caption | 8 | Bold | "TODAY'S APPOINTMENTS" |
+| Hint | 8 | Regular | "YYYY-MM-DD, for example 2026-12-08" |
+| Tagline | 7 | Bold | "LAW OFFICE" under the wordmark |
 
 ## 3.5 Layout and Spacing
 
 ```text
 ┌────────────┬──────────────────────────────────────────────────────┐
-│            │ HEADER  Page title                 Date · Signed in  │
+│            │ HEADER  Page title                         Date      │
 │  SIDEBAR   ├──────────────────────────────────────────────────────┤
 │  230 px    │                                                      │
 │            │  CONTENT                                             │
 │  Logo      │  Form panel (left)   │   Search bar + table (right)  │
-│  Menu      │                      │                               │
+│  Menu      │                      │   details panel               │
 │            │                                                      │
-│  Account   ├──────────────────────────────────────────────────────┤
-│  buttons   │ STATUS BAR  last action message                      │
+│  Exit      ├──────────────────────────────────────────────────────┤
+│            │ STATUS BAR  last action message                      │
 └────────────┴──────────────────────────────────────────────────────┘
 ```
 
 | Item | Value |
 |---|---|
-| Default window | 1360 × 780 (opens maximized on Windows) |
-| Minimum window | 1100 × 640 |
-| Target screen | 1366 × 768 laptop |
+| Starting window | 1360 × 780, then shown maximised |
+| Minimum window | 1200 × 680 (never more than the screen can show) |
 | Sidebar width | 230 px, full height |
 | Header padding | 24 px left/right, 12 px top/bottom |
 | Page padding | 12 px |
 | Table row height | 26 px |
-| Button padding | 10 px × 5 px |
-| Tab padding | 14 px × 6 px |
 | Space between cards | 10 px |
-| Chart size | 340 × 300 px |
 
-**Page pattern:** most management screens put the **form on the left** and the **search bar and table on the right**, so the user enters data and sees the result side by side.
+Sizes are in Qt's device-independent pixels, so Qt enlarges them on high-resolution
+(125 %, 150 %) screens. **Page pattern:** management screens put the **form on the left**
+and the **search bar and table on the right**. Long forms (Notarial Register, the payment
+column) scroll while their buttons stay pinned below them.
 
 ## 3.6 Components
 
 **Sidebar**
-- Navy background with the logo (gold "S" in a gold-outlined square), "SCHEDRYN" and "Law Office".
-- Menu items: Dashboard, Appointment Management, Transaction Management, Reports.
-- The **open page** has a lighter navy background and a **4 px gold marker** on its left edge.
-- Items change shade when the mouse is over them.
-- Bottom group: Change Password, Log Out, and Exit (Exit in light red).
+- Navy background with the logo: a navy calendar with gold binding tabs and gold scales of
+  justice, the SCHEDRYN wordmark in white and "LAW OFFICE" in gold (drawn with QPainter).
+- Menu: Dashboard, Appointment Management, Transaction Management.
+- The **open page** has a lighter navy background and a **4 px gold marker** on its left edge;
+  items change shade under the mouse.
+- "Exit" in light red at the bottom.
 
-**Header**
-- White bar: page title on the left, today's date and "Signed in as …" on the right.
+**Header** — white bar: page title on the left, today's date (e.g. "Wednesday, 2 December
+2026") on the right, a thin border below.
 
-**Summary cards (Dashboard)**
-- White card, 1 px border, a **5 px coloured stripe** on the left, uppercase caption, large coloured value.
-- Five cards: Today's Appointments (navy), Pending (amber), Confirmed (blue), Collected Today (green), Unpaid Legal Fees (red).
+**Summary cards (Dashboard)** — white card, 1 px border, a 5 px coloured stripe on the left,
+uppercase caption and a large coloured number. Three cards: Today's Appointments (navy),
+Pending (amber), Confirmed (blue).
 
-**Collections chart (Dashboard)**
-- Bar chart of the last 7 days; **today's bar in gold**, earlier days in navy.
-- Short amounts above bars (₱1.5k), day and date below, 7-day total at the top.
-
-**Tables**
-- Navy heading row with white bold text.
-- Striped rows (white / `#F7F8FB`); selected row light blue (`#D6E2F7`).
-- Status text coloured by status; vertical and horizontal scroll bars.
+**Tables** — navy heading row with white bold text; striped rows (white / `#F7F8FB`); the
+selected row light blue (`#D6E2F7`); row text coloured by status; whole rows are selected,
+one at a time; a grey note in the middle when the table is empty (for example "No clients
+yet. Add one with the form.").
 
 **Buttons**
 
 | Type | Look | Used for |
 |---|---|---|
-| Primary | Blue fill, white bold text | Main action: Create Appointment, Record Payment, Save Entry, Log In |
-| Secondary | White with grey border | Clear, Search, Show All, Refresh, Save Receipt |
+| Primary | Blue fill, white bold text | Add Client, Add Service, Book Appointment, Confirm, Record Payment, Save Entry |
+| Secondary | White with grey border | Save Changes, Clear / Cancel Edit, Search, Show All, Complete, Reschedule, Next Doc. No., Activate, Deactivate |
 | Danger | White with red text and border | Cancel Appointment |
 
 **Forms**
-- Label on the left, text box on the right; required fields marked with `*`.
+- Label on the left, field on the right; required fields marked with `*`.
 - Text boxes: white, grey border, **blue border when selected**.
-- Drop-down lists (read-only) for choices: client, service, status, category, method.
-- Hints in small grey text under the fields that need a format.
-- Related short fields side by side (Book No. / Series, Page No. / Doc. No., Date / Time).
+- Drop-down lists for choices (client, service, client type, category, method, notarial act,
+  appointment); only listed values can be chosen, and the mouse wheel never changes a
+  choice by accident.
+- "Find appointment" search boxes above the appointment lists narrow the list as you type
+  ("1 of 4 appointments match") without choosing anything.
+- Hints in small grey text under fields that need a format.
+- Related short fields side by side (Book No. / Series, Page No. / Doc. No., Entry date / Time).
 
-**Tabs (Appointment Management)**
-- Appointments · Clients · Legal Services · Notarial Register.
-- Selected tab: white with navy text; others: light grey with grey text.
-
-**Login window**
-- Two panels: navy brand panel (logo, name, tagline, short gold line) and a white form panel.
-- First run shows "Create your account"; later runs show "Welcome back".
-- Password characters hidden as dots.
+**Tabs (Appointment Management)** — Appointments · Clients · Legal Services · Notarial
+Register. The open tab is white with navy text; the others are light grey with grey text.
 
 ## 3.7 Feedback and Messages
 
 | Situation | How it is shown |
 |---|---|
 | Invalid input or broken rule | Warning window titled "Please check your input" with a plain explanation |
-| Database problem | Error window titled "Database error" |
-| Permanent or important action (cancel, complete, notarial entry, log out, exit) | Yes/No confirmation |
+| Database problem | Error window titled "Database error"; nothing is saved |
+| Permanent or important action (complete, cancel, payment, notarial entry, exit) | Yes/No confirmation; No is the default |
 | Possible conflict of interest | Warning listing each match; the lawyer chooses whether to continue |
-| Successful action | Message in the status bar (and an information window after booking) |
-| File saved (receipt, report) | Shows where it was saved; on Windows, offers to open it |
+| Successful action | Message in the status bar, and an information window after booking, recording a payment, saving a notarial entry or confirming a fully paid appointment |
 
-**Message style:** short, plain sentences that say what went wrong and how to fix it, for example *"Date must use the format YYYY-MM-DD (for example 2026-11-20)."*
+**Message style:** short, plain sentences that say what went wrong and how to fix it, for
+example *"Amount must be an amount in pesos with at most two decimal places (example: 1500
+or 1,500.50)."*
 
 ## 3.8 Accessibility Notes
 
 - Status colours are always paired with the status word.
 - Dark text on light backgrounds and white text on navy keep good contrast.
-- Every action can be done with clearly labelled buttons; **Enter** submits the login form and runs searches.
-- Required fields are marked, and every error names the field to fix.
+- **Enter** runs the searches; in a "Find appointment" box it moves to the list.
+- Drop-down lists can be changed with the arrow keys.
+- Required fields are marked, and every warning names the field to fix.
+
+---
+
+# 4. The Application, Section by Section
+
+## 4.1 Dashboard
+
+- **Cards:** Today's Appointments (today's appointments, not counting cancelled ones),
+  Pending and Confirmed (on any date).
+- **Today's Schedule:** time, reference, client, legal service, legal matter and status of
+  today's appointments that are not cancelled; "No appointments today." when there are none.
+- Reloaded every time the page is opened, and on a new day (section 2.5).
+
+## 4.2 Clients (Appointment Management tab)
+
+- **Form:** name\*, client type\*, contact\*, e-mail, address.
+- **Contact numbers:** mobile `09XX XXX XXXX` or `+63 9XX XXX XXXX`; Metro Manila
+  landline `(02) 8XXX XXXX`; provincial landline `(0AA) XXX XXXX`. Spaces, dashes and
+  brackets are ignored, and the number is saved in digits only.
+- Names may contain letters, digits, spaces and `. , - ' & ( ) /` (up to 100 characters).
+  Two clients may share a name or number; the booking list then adds the client ID.
+- **Search** by part of the name; **Show All** lists everyone.
+- **Appointment History:** click a client to see their appointments (date, time, reference,
+  status, service, legal matter).
+- Add, edit and Cancel Edit as in section 1.6. Clients are never deleted.
+
+## 4.3 Legal Services (Appointment Management tab)
+
+- **Form:** name\* (unique, letter case ignored), category\*, fee\* in pesos (e.g. `1500`
+  or `1,500.50`), duration\* in whole minutes.
+- **Table:** all services, active and inactive, with status, category, fee and duration.
+- **Activate / Deactivate** under the table; only active services can be booked.
+- Add Service is greyed out while a service is open for editing; **Save Changes** saves it
+  and **Cancel Edit** discards the changes.
+- Changing a fee or duration never changes appointments already booked. Services are never
+  deleted, and the lawyer's changes are kept on every later start.
+
+## 4.4 Appointments (Appointment Management tab)
+
+- **Booking form:** client\*, legal service\* (the hint shows its fee and duration), legal
+  matter\* (up to 500 characters), adverse party (up to 200 characters; checked for
+  conflicts of interest), date\* (`YYYY-MM-DD`), start time\* (24-hour `HH:MM`).
+- **Rules:** office hours 08:00–17:00 and the whole appointment must fit; no past dates or
+  past times today; no overlap with another Pending or Confirmed appointment; conflict of
+  interest asked about first (section 1.3).
+- **Table:** reference, status, date, time, client, service, legal matter, fee and payment
+  status; **search** by client name or reference, **filter** by date.
+- **Details panel** for the selected appointment: client, service, date and time, legal
+  matter, adverse party, fee, total paid, balance, payment status and conflict check.
+- **Actions:** Reschedule (new date and time, same rules as booking), Confirm, Complete,
+  Cancel Appointment. Buttons that do not apply to the status are greyed out. When an
+  appointment cannot be cancelled, a note under the buttons says why.
+
+## 4.5 Transaction Management
+
+- **Payment Summary:** a "Find appointment" box and the appointment list (cancelled
+  appointments are not listed), then the reference, client, service, appointment status,
+  fee, total paid, balance and payment status.
+- **Record Payment:** amount\*, payment method\*, OR number\* (letters, digits, `-` and `/`,
+  up to 30 characters; never used before), notes (up to 500 characters). The method stays
+  chosen for the next payment. Record Payment is greyed out once the appointment is fully
+  paid ("Fully paid: there is no balance left to pay.").
+- Partial payments are allowed; a payment may not be more than the balance. Payments are
+  dated when they are saved and cannot be edited or deleted.
+- **Payment History:** date and time, OR number, amount, appointment, client, method and
+  notes. **Search** by OR number, client or reference; **filter** by payment date; tick
+  "Only the chosen appointment" to see one appointment's payments.
+
+## 4.6 Notarial Register (Appointment Management tab)
+
+- **Form:** Book No.\* (text, e.g. `12` or `XII`), Series\* (the year), Page No.\* and
+  Doc. No.\* (whole numbers above zero), entry date\* and time\*, notarial act\*, document
+  title\*, principal names\* and addresses\*, "Personally known to me", evidence of identity
+  (required if not personally known), witnesses, notarial fee\*, place\*, linked
+  appointment (optional; cancelled ones are not listed), remarks (required for "Other").
+- **Next Doc. No.** suggests the next unused number for the Book and Series; any other
+  unused number may be typed instead.
+- **Table:** date, time, Doc. No., Book No., Series, act, document title, principals, fee and
+  linked appointment; **search** principal names or document title; **filter** by Book No.
+  and Series.
+- **Details:** the selected entry in full, read only, marked "Permanent entry: it cannot be
+  edited or deleted."
+- There is no edit or delete button, and the database itself refuses changes.
+
+---
+
+# 5. Installing, Launching and Testing
+
+All commands are for Windows PowerShell and are run from the **project root** (the
+`Schedryn` folder that contains `requirements.txt`).
+
+## 5.1 Install the Dependencies
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+The only third-party package is PyQt6 (`PyQt6==6.12.1`). SQLite and `unittest` come with
+Python.
+
+## 5.2 Launch the Application
+
+```powershell
+.\.venv\Scripts\python.exe .\Legal_Management_System\legal_management_system\main.py
+```
+
+The program uses `Legal_Management_System/legal_management_system/data/schedryn.db`
+(found from the program's own folder, whatever folder the terminal is in). The first run
+creates it with the starting legal services.
+
+**Trying the program on a separate database.** `main.main()` accepts another database
+path. This leaves the real database and its error log untouched:
+
+```powershell
+$testDir = Join-Path $env:TEMP "schedryn_acceptance"
+New-Item -ItemType Directory -Force $testDir | Out-Null
+$env:SCHEDRYN_TEST_DB  = Join-Path $testDir "acceptance_01.db"
+$env:SCHEDRYN_TEST_LOG = Join-Path $testDir "error_log.txt"
+$env:PYTHONPATH = ".\Legal_Management_System\legal_management_system"
+.\.venv\Scripts\python.exe -c "import os, file_handler, main; file_handler.ERROR_LOG_FILE = os.environ['SCHEDRYN_TEST_LOG']; raise SystemExit(main.main(os.environ['SCHEDRYN_TEST_DB']))"
+```
+
+## 5.3 Run the Test Suite
+
+```powershell
+$env:PYTHONPATH = ".\Legal_Management_System\legal_management_system"
+.\.venv\Scripts\python.exe -m unittest discover -s .\Legal_Management_System\legal_management_system\tests -v
+```
+
+- Every test uses its own temporary database and error log, never `data/schedryn.db`.
+- The window tests (`test_gui_qt.py`) run Qt on its "offscreen" platform, so no window
+  appears, and every dialog is answered by the test. They do not replace trying the
+  program with a real mouse and keyboard.
+- One start-up test runs `main.main()` in a separate Python process to check that the
+  program starts and closes on its own.

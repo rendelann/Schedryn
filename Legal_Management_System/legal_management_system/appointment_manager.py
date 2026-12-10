@@ -248,6 +248,24 @@ def cancel_appointment(connection: sqlite3.Connection, appointment_id: int) -> d
     return _change_status(connection, appointment_id, _ACTIVE_STATUSES, "Cancelled")
 
 
+def cancellation_block_reason(connection: sqlite3.Connection,
+                              appointment_id: int) -> str | None:
+    """
+    Why the appointment can never be cancelled, or None if nothing stops it:
+    a recorded payment, or a link from the permanent notarial register.
+    The screens use it to grey out Cancel and say why; cancel_appointment()
+    applies the same rule (and the status rule) again when saving.
+    """
+    if connection.execute("SELECT 1 FROM transactions WHERE appointment_id = ? LIMIT 1",
+                          (appointment_id,)).fetchone() is not None:
+        return "This appointment has a recorded payment and cannot be cancelled."
+    if connection.execute("SELECT 1 FROM notarial_register WHERE appointment_id = ? LIMIT 1",
+                          (appointment_id,)).fetchone() is not None:
+        return ("This appointment is linked to a notarial register entry "
+                "and cannot be cancelled.")
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Private helpers
 # ---------------------------------------------------------------------------
@@ -268,13 +286,9 @@ def _change_status(connection: sqlite3.Connection, appointment_id: int,
 
 
 def _check_can_cancel(connection: sqlite3.Connection, appointment_id: int) -> None:
-    if connection.execute("SELECT 1 FROM transactions WHERE appointment_id = ? LIMIT 1",
-                          (appointment_id,)).fetchone() is not None:
-        raise ValueError("This appointment has a recorded payment and cannot be cancelled.")
-    if connection.execute("SELECT 1 FROM notarial_register WHERE appointment_id = ? LIMIT 1",
-                          (appointment_id,)).fetchone() is not None:
-        raise ValueError("This appointment is linked to a notarial register entry "
-                         "and cannot be cancelled.")
+    reason = cancellation_block_reason(connection, appointment_id)
+    if reason is not None:
+        raise ValueError(reason)
 
 
 def _check_legal_matter(legal_matter: str) -> str:

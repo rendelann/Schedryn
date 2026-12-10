@@ -3,6 +3,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import database
 import services
@@ -637,14 +638,100 @@ class DefaultServiceTests(DatabaseTestCase):
         self.assertEqual(self.count("services"), 8)
 
     def test_seeding_keeps_existing_service_unchanged(self):
+        # A database that already has a service is not new: nothing is added
+        # (Stage 6B.1 - before, the seven missing default names were added).
         insert(self.connection, "services", service_row(
             name="legal consultation", price_centavos=200000, duration_min=45,
             status="Inactive"))
-        self.assertEqual(database.seed_default_services(self.connection), 7)
+        self.assertEqual(database.seed_default_services(self.connection), 0)
         row = self.connection.execute(
             "SELECT name, price_centavos, duration_min, status FROM services "
             "WHERE name = 'Legal Consultation'").fetchone()
         self.assertEqual(tuple(row), ("legal consultation", 200000, 45, "Inactive"))
+        self.assertEqual(self.count("services"), 1)
+        self.assertFalse(self.connection.in_transaction)
+
+
+class DefaultServicesOnRestartTests(DatabaseTestCase):
+    """Stage 6B.1: the starting services are added to a new database only.
+    Each 'restart' prepares the database and seeds it again, as main.py does
+    on every start."""
+
+    def restart(self):
+        database.init_db(self.db_path)
+        with database.open_connection(self.db_path) as connection:
+            return database.seed_default_services(connection)
+
+    def services(self):
+        return {row["service_id"]: tuple(row[1:]) for row in self.connection.execute(
+            "SELECT service_id, name, category, price_centavos, duration_min, status "
+            "FROM services ORDER BY service_id")}
+
+    def default_id(self, name):
+        return self.connection.execute(
+            "SELECT service_id FROM services WHERE name = ?", (name,)).fetchone()[0]
+
+    def test_first_start_adds_the_eight_services(self):
+        self.assertEqual(self.restart(), 8)
+        self.assertEqual({name for _, (name, *rest) in self.services().items()},
+                         set(SERVICE_ASSIGNMENTS))
+
+    def test_repeated_starts_add_nothing(self):
+        self.restart()
+        before = self.services()
+        for _ in range(3):
+            self.assertEqual(self.restart(), 0)
+        self.assertEqual(self.services(), before)
+
+    def test_renamed_default_service_does_not_come_back(self):
+        self.restart()
+        service_id = self.default_id("Legal Consultation")
+        self.connection.execute("UPDATE services SET name = 'Initial Consultation' "
+                                "WHERE service_id = ?", (service_id,))
+        self.assertEqual(self.restart(), 0)
+        names = [name for name, *rest in self.services().values()]
+        self.assertNotIn("Legal Consultation", names)
+        self.assertIn("Initial Consultation", names)
+        self.assertEqual(len(names), 8)
+
+    def test_modified_default_values_are_kept(self):
+        self.restart()
+        service_id = self.default_id("Contract Review")
+        self.connection.execute(
+            "UPDATE services SET category = 'Consultation', price_centavos = 425050, "
+            "duration_min = 45, status = 'Inactive' WHERE service_id = ?", (service_id,))
+        self.restart()
+        self.assertEqual(self.services()[service_id],
+                         ("Contract Review", "Consultation", 425050, 45, "Inactive"))
+
+    def test_customised_list_is_unchanged_after_restart(self):
+        # Renamed, changed, deactivated and a new service of the lawyer's own.
+        self.restart()
+        self.connection.execute("UPDATE services SET name = 'Notarial Act', "
+                                "price_centavos = 50000 WHERE service_id = ?",
+                                (self.default_id("Notarization of a Document"),))
+        self.connection.execute("UPDATE services SET status = 'Inactive' "
+                                "WHERE service_id = ?",
+                                (self.default_id("Court Appearance"),))
+        insert(self.connection, "services", service_row(
+            name="Annulment Consultation", price_centavos=250000, duration_min=90))
+        before = self.services()
+        self.assertEqual(self.restart(), 0)
+        self.assertEqual(self.services(), before)
+        self.assertEqual(len(before), 9)
+
+    def test_database_whose_services_were_never_added_gets_them(self):
+        # init_db ran but seeding never did (e.g. a start that failed midway).
+        database.init_db(self.db_path)
+        self.assertEqual(self.count("services"), 0)
+        self.assertEqual(self.restart(), 8)
+
+    def test_a_failed_seed_saves_nothing(self):
+        with mock.patch.object(database, "DEFAULT_SERVICES",
+                               database.DEFAULT_SERVICES + (database.DEFAULT_SERVICES[0],)):
+            with self.assertRaises(sqlite3.IntegrityError):      # duplicate name
+                database.seed_default_services(self.connection)
+        self.assertEqual(self.count("services"), 0)
         self.assertFalse(self.connection.in_transaction)
 
 

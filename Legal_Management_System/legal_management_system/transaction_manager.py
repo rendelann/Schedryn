@@ -113,6 +113,35 @@ def get_payment_summary(connection: sqlite3.Connection, appointment_id: int) -> 
     """
     appointment = appointment_manager.get_appointment(connection, appointment_id)
     total_paid, payment_count = _paid_so_far(connection, appointment_id)
+    return _summary(appointment, total_paid, payment_count)
+
+
+def get_payment_summaries(connection: sqlite3.Connection,
+                          appointments: list[dict]) -> dict[int, dict]:
+    """
+    Return the payment summary of many appointments at once, by
+    appointment_id, each exactly as get_payment_summary() gives it.
+
+    'appointments' are appointment records as list_appointments() or
+    get_appointment() return them. The payments of all of them are added up
+    in one query, so a long appointment list does not need one query per
+    appointment.
+    """
+    if not appointments:
+        return {}
+    paid = {row[0]: (row[1], row[2]) for row in connection.execute(
+        "SELECT appointment_id, sum(amount_centavos), count(*) FROM transactions "
+        "GROUP BY appointment_id")}
+    summaries = {}
+    for appointment in appointments:
+        total_paid, payment_count = paid.get(appointment["appointment_id"], (0, 0))
+        summaries[appointment["appointment_id"]] = _summary(appointment, total_paid,
+                                                            payment_count)
+    return summaries
+
+
+def _summary(appointment: dict, total_paid: int, payment_count: int) -> dict:
+    """The payment summary of one appointment, given what has been paid."""
     fee = appointment["fee_centavos"]
     return {
         "appointment_id": appointment["appointment_id"],

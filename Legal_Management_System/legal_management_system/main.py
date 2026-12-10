@@ -2,30 +2,40 @@
 main.py - Schedryn (start the program here).
 
 Starting the program (Schedryn.md, sections 1.1 and 2.5):
-1. Prepare the database (data/schedryn.db): create the tables if they do not
+1. Create the one Qt application (PyQt6). Qt draws sharply on high-resolution
+   (high-DPI) screens by itself.
+2. Prepare the database (data/schedryn.db): create the tables if they do not
    exist yet.
-2. Open ONE connection and add any of the starting legal services that are
-   missing (services the lawyer already has are never changed).
-3. Open the desktop window (gui.py) and hand it that connection.
-4. Close the connection when the window closes, however it closes.
+3. Open ONE connection. A new database gets the starting legal services; an
+   existing one is left as the lawyer has it.
+4. Open the desktop window (gui_qt.py) and hand it that connection.
+5. Close the connection when the window closes, however it closes.
 
-If the database cannot be opened, an error window explains why and the
-program stops.
+If a step fails (the database cannot be opened or prepared, or the window
+cannot be built), the details and the traceback are written to
+data/error_log.txt, a message explains what happened, the connection is
+closed and the program stops. Nothing fails silently.
 
 Run with:  python main.py
 
-The earlier console menu has been retired. Its modules (appointment_system.py,
-transaction_system.py, services.py and file_handler.py) are kept for now.
+The window is built with PyQt6 (gui_qt.py). The earlier console menu has been
+retired; its modules (appointment_system.py, transaction_system.py and
+services.py) are kept for now, and file_handler.py still writes the error log.
 """
 
 from __future__ import annotations
 
 import sqlite3
-import tkinter as tk
-from tkinter import messagebox
+import sys
+import traceback
+
+from PyQt6.QtWidgets import QApplication
 
 import database
-import gui
+import file_handler
+import gui_qt
+
+STARTUP_ERROR_TITLE = "Schedryn could not start"
 
 
 def open_database(db_path: database.DbPath | None = None) -> sqlite3.Connection:
@@ -44,39 +54,96 @@ def open_database(db_path: database.DbPath | None = None) -> sqlite3.Connection:
     return connection
 
 
+def make_application() -> QApplication:
+    """The one Qt application of the program (an existing one is reused)."""
+    application = QApplication.instance()
+    if application is None:
+        application = QApplication(sys.argv)
+    application.setApplicationName("Schedryn")
+    return application
+
+
 def main(db_path: database.DbPath | None = None) -> int:
     """
     Run Schedryn until its window is closed. Returns 0 after a normal close,
-    or 1 if the database could not be opened.
+    or 1 if it could not start (the reason is shown and logged).
+    An unexpected error while the window is running is logged and passed on.
     """
-    root = tk.Tk()
+    try:
+        # Kept in a variable on purpose: PyQt frees an application nobody
+        # refers to, and no window can be made without one.
+        application = make_application()
+    except Exception as error:                 # e.g. no screen to show it on
+        where = _log_startup_error(error, "opening the window")
+        print("Schedryn could not open its window: " + str(error) + "\n" + where,
+              file=sys.stderr)
+        return 1
+
+    try:
+        connection = open_database(db_path)
+    except (sqlite3.Error, OSError) as error:
+        where = _log_startup_error(error, "opening the database")
+        _show_startup_error("Database error",
+                            "Schedryn could not open its database, so it will close."
+                            "\n\nDetails: " + str(error) + "\n\n" + where)
+        return 1
+    except Exception as error:                 # a fault while preparing the database
+        where = _log_startup_error(error, "preparing the database")
+        _show_startup_error(STARTUP_ERROR_TITLE,
+                            "Schedryn could not prepare its database, so it will "
+                            "close.\n\nDetails: " + str(error) + "\n\n" + where)
+        return 1
+
+    window = None
     try:
         try:
-            connection = open_database(db_path)
-        except (sqlite3.Error, OSError) as error:
-            root.withdraw()            # show only the message, not an empty window
-            messagebox.showerror(
-                "Database error",
-                "Schedryn could not open its database, so it will close.\n\n"
-                "Details: " + str(error),
-                parent=root)
+            window = gui_qt.SchedrynApp(connection)
+        except Exception as error:
+            where = _log_startup_error(error, "building the window")
+            _show_startup_error(STARTUP_ERROR_TITLE,
+                                "Schedryn could not build its window, so it will "
+                                "close. Your records were not changed.\n\n"
+                                "Details: " + str(error) + "\n\n" + where)
             return 1
-
         try:
-            gui.SchedrynApp(root, connection).run()
-        finally:
-            connection.close()
+            window.run()
+        except Exception as error:
+            _log_startup_error(error, "running the window")
+            raise
         return 0
     finally:
-        _destroy_window(root)
+        connection.close()
+        _destroy_window(window)
 
 
-def _destroy_window(root: tk.Tk) -> None:
-    """Close the window if it is still open (Exit may have closed it already)."""
+def _log_startup_error(error: BaseException, context: str) -> str:
+    """Write the error and its traceback to the error log (and to the console,
+    if there is one). Returns a sentence saying where the details are."""
+    if sys.stderr is not None:                 # None when started without a console
+        traceback.print_exception(type(error), error, error.__traceback__, file=sys.stderr)
     try:
-        root.destroy()
-    except tk.TclError:
-        pass
+        file_handler.log_error(error, context=context)
+    except OSError:
+        return "The details could not be written to the error log."
+    return "The details were written to data/error_log.txt."
+
+
+def _show_startup_error(title: str, message: str) -> None:
+    """Show only the message, not a half-built window. If even the message
+    cannot be shown, it is printed instead."""
+    try:
+        gui_qt.show_error(None, title, message)
+    except Exception:
+        print(title + ": " + message, file=sys.stderr)
+
+
+def _destroy_window(window: gui_qt.SchedrynApp | None) -> None:
+    """Take the window away if it was made (Exit may have closed it already)."""
+    if window is None:
+        return
+    window.day_timer.stop()
+    window.hide()
+    window.deleteLater()
 
 
 if __name__ == "__main__":

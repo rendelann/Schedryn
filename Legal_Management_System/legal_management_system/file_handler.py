@@ -7,7 +7,8 @@ Files used (all inside the program's folder):
 - data/transactions.csv   payments, one row per payment
                           read with "r", new payments added with "a" (append)
 - receipts/<ID>.txt       one receipt per payment, written with "w"
-- data/error_log.txt      unexpected errors, added with "a" (append)
+- data/error_log.txt      unexpected errors with their tracebacks, added with
+                          "a" (append); used by the desktop window and main.py
 
 "with open(...)" is used every time, so each file is closed automatically,
 even if an error happens while reading or writing.
@@ -20,6 +21,7 @@ and the program starts fresh; damaged rows in the payments file are skipped.
 import csv
 import json
 import os
+import traceback
 from datetime import datetime
 
 import services
@@ -172,10 +174,30 @@ def save_receipt(transaction, appointment, folder=RECEIPTS_FOLDER):
     return file_path
 
 
-def log_error(error, file_path=ERROR_LOG_FILE):
-    """Add an unexpected error to the error log (append mode "a")."""
+def log_error(error, file_path=None, context=""):
+    """
+    Add an unexpected error to the error log (append mode "a").
+
+    The first line has the date and time, the kind of error and its message,
+    and what the program was doing (context), if given. If the error was
+    raised, its full traceback follows, indented, so the place in the code
+    can be found. Only the error and the code lines are written, never the
+    values the program was working with.
+
+    file_path defaults to ERROR_LOG_FILE, read when the error is logged.
+    Raises OSError if the log cannot be written.
+    """
+    if file_path is None:
+        file_path = ERROR_LOG_FILE
     folder = os.path.dirname(file_path)
     os.makedirs(folder, exist_ok=True)
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    line = stamp + "  " + type(error).__name__ + ": " + str(error)
+    if context:
+        line = line + "  (while " + context + ")"
+    lines = [line]
+    if error.__traceback__ is not None:
+        details = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+        lines += ["    " + text for text in details.rstrip("\n").split("\n")]
     with open(file_path, "a", encoding="utf-8") as file:
-        file.write(stamp + "  " + type(error).__name__ + ": " + str(error) + "\n")
+        file.write("\n".join(lines) + "\n")

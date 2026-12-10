@@ -289,6 +289,61 @@ class SummaryAndRetrievalTests(PaymentTestCase):
             transaction_manager.get_payment(self.connection, 999)
 
 
+class ManySummariesTests(PaymentTestCase):
+    """get_payment_summaries() must give exactly what get_payment_summary()
+    gives for each appointment."""
+
+    def setUp(self):
+        super().setUp()
+        self.partly = self.appointment_id                          # 500 of 1,500 paid
+        self.pay("500")
+        self.paid = self.book("11:00", client=self.ben)            # paid in two parts
+        self.pay("1000", appointment_id=self.paid)
+        self.pay("500", appointment_id=self.paid)
+        self.unpaid = self.book("13:00")
+        self.cancelled = self.book("15:00", client=self.ben)
+        appointment_manager.cancel_appointment(self.connection, self.cancelled)
+
+    def test_same_as_one_at_a_time(self):
+        appointments = appointment_manager.list_appointments(self.connection)
+        summaries = transaction_manager.get_payment_summaries(self.connection, appointments)
+        self.assertEqual(set(summaries),
+                         {self.partly, self.paid, self.unpaid, self.cancelled})
+        for appointment_id, summary in summaries.items():
+            with self.subTest(appointment_id=appointment_id):
+                self.assertEqual(summary, self.summary(appointment_id))
+                self.assertEqual(set(summary), SUMMARY_KEYS)
+        self.assertEqual([summaries[i]["payment_status"]
+                          for i in (self.partly, self.paid, self.unpaid, self.cancelled)],
+                         ["Partially Paid", "Paid", "Unpaid", "Unpaid"])
+        self.assertEqual(summaries[self.paid]["payment_count"], 2)
+        self.assertEqual(summaries[self.partly]["balance_centavos"], 100000)
+        self.assertEqual(summaries[self.cancelled]["appointment_status"], "Cancelled")
+
+    def test_only_the_appointments_given(self):
+        one = [appointment_manager.get_appointment(self.connection, self.paid)]
+        summaries = transaction_manager.get_payment_summaries(self.connection, one)
+        self.assertEqual(summaries, {self.paid: self.summary(self.paid)})
+
+    def test_no_appointments(self):
+        self.assertEqual(transaction_manager.get_payment_summaries(self.connection, []), {})
+
+    def test_uses_the_copied_fee_not_the_current_price(self):
+        service_manager.update_service(self.connection, self.services["Legal Consultation"],
+                                       "Legal Consultation", "Consultation", "2000", "60")
+        appointments = appointment_manager.list_appointments(self.connection)
+        summaries = transaction_manager.get_payment_summaries(self.connection, appointments)
+        self.assertEqual(summaries[self.partly]["fee_centavos"], 150000)
+        self.assertEqual(summaries[self.partly], self.summary(self.partly))
+
+    def test_reads_without_writing(self):
+        appointments = appointment_manager.list_appointments(self.connection)
+        before = self.count()
+        transaction_manager.get_payment_summaries(self.connection, appointments)
+        self.assertEqual(self.count(), before)
+        self.assertFalse(self.connection.in_transaction)
+
+
 class HistoryTests(PaymentTestCase):
 
     def setUp(self):

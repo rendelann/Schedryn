@@ -101,6 +101,32 @@ class FileHandlerTests(unittest.TestCase):
         self.assertEqual(len(lines), 2)
         self.assertIn("ValueError: first problem", lines[0])
 
+    def test_error_log_has_the_traceback_and_what_was_happening(self):
+        log_file = os.path.join(self.folder, "logs", "error_log.txt")   # folder made
+        try:
+            {}["missing_key"]
+        except KeyError as error:
+            file_handler.log_error(error, log_file, context="loading the dashboard")
+        with open(log_file, "r", encoding="utf-8") as log:
+            lines = log.read().splitlines()
+        self.assertIn("KeyError: 'missing_key'", lines[0])
+        self.assertIn("(while loading the dashboard)", lines[0])
+        self.assertTrue(lines[1].startswith("    Traceback (most recent call last):"))
+        self.assertTrue(any("test_file_handler.py" in line for line in lines[1:]))
+        self.assertTrue(all(line.startswith("    ") for line in lines[1:]))
+        self.assertEqual(lines[-1].strip(), "KeyError: 'missing_key'")
+
+    def test_error_log_default_file_is_read_when_logging(self):
+        log_file = os.path.join(self.folder, "error_log.txt")
+        original = file_handler.ERROR_LOG_FILE
+        file_handler.ERROR_LOG_FILE = log_file
+        try:
+            file_handler.log_error(RuntimeError("late"))
+        finally:
+            file_handler.ERROR_LOG_FILE = original
+        with open(log_file, "r", encoding="utf-8") as log:
+            self.assertIn("RuntimeError: late", log.read())
+
 
 if __name__ == "__main__":
     unittest.main()

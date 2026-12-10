@@ -258,7 +258,8 @@ SCHEMA_STATEMENTS: tuple[str, ...] = _CREATE_TABLES + _CREATE_INDEXES + _CREATE_
 # (name, category, price in centavos, duration in minutes).
 # Names and fees are the ones in services.py (PHP 1,500.00 -> 150000); a test
 # checks that the two lists stay the same. Not added automatically: call
-# seed_default_services() when the application is connected to the database.
+# seed_default_services() when the application is connected to the database
+# (it adds them to a new database only).
 DEFAULT_SERVICES: tuple[tuple[str, str, int, int], ...] = (
     ("Legal Consultation", "Consultation", 150000, 60),
     ("Notarization of a Document", "Notarial Service", 30000, 15),
@@ -376,17 +377,19 @@ def init_db(db_path: DbPath | None = None) -> None:
 
 def seed_default_services(connection: sqlite3.Connection) -> int:
     """
-    Add the services in DEFAULT_SERVICES that are not in the database yet,
-    all in one transaction. A service whose name already exists is left as it
-    is, so the lawyer's own changes are never overwritten.
-    Returns how many services were added.
+    Give a NEW database the starting services in DEFAULT_SERVICES, all in one
+    transaction. Returns how many services were added.
+
+    Services are never deleted, so a services table with no rows at all means
+    the database is new. Once it has any service, nothing is added again: a
+    default service the lawyer renamed (or changed in any other way) never
+    comes back under its old name when Schedryn starts. The check is made
+    inside the write lock, so two starts at the same moment cannot both add.
     """
-    added = 0
     with write_transaction(connection):
-        for name, category, price_centavos, duration_min in DEFAULT_SERVICES:
-            cursor = connection.execute(
-                "INSERT INTO services (name, category, price_centavos, duration_min) "
-                "VALUES (?, ?, ?, ?) ON CONFLICT (name) DO NOTHING",
-                (name, category, price_centavos, duration_min))
-            added = added + cursor.rowcount
-    return added
+        if connection.execute("SELECT 1 FROM services LIMIT 1").fetchone() is not None:
+            return 0                     # an existing database: keep the lawyer's list
+        connection.executemany(
+            "INSERT INTO services (name, category, price_centavos, duration_min) "
+            "VALUES (?, ?, ?, ?)", DEFAULT_SERVICES)
+    return len(DEFAULT_SERVICES)
