@@ -44,6 +44,26 @@ OFFICE_CLOSES = "17:00"
 LEGAL_MATTER_MAX_LENGTH = 500
 ADVERSE_PARTY_MAX_LENGTH = 200
 
+# Common legal matters offered by the booking form's drop-down list, with
+# OTHER_LEGAL_MATTER last: choosing it lets the lawyer type any other matter.
+# Only a convenience for the screen: legal_matter stays free text (the same
+# length rule applies), so typed matters and earlier appointments are kept
+# exactly as written. Change this list to suit the office.
+OTHER_LEGAL_MATTER = "Others"
+LEGAL_MATTER_CHOICES: tuple[str, ...] = (
+    "Annulment / Family Law Matter",
+    "Collection of Sum of Money",
+    "Contract Drafting or Review",
+    "Criminal Complaint",
+    "Estate Settlement / Inheritance",
+    "Labor / Employment Concern",
+    "Land Title / Property Concern",
+    "Lease or Rental Concern",
+    "Preparation of Affidavit",
+    "Sale of Property (Deed of Sale)",
+    "Special Power of Attorney",
+)
+
 # Statuses that keep a time slot taken and that can still be rescheduled.
 _ACTIVE_STATUSES = ("Pending", "Confirmed")
 

@@ -123,10 +123,16 @@ Every button follows the same path. The window never touches the database direct
    ▼
  Choose CLIENT and LEGAL SERVICE (only active services are listed)
    ▼
- Enter LEGAL MATTER (required) and ADVERSE PARTY (optional)
+ Choose LEGAL MATTER from the list, or choose "Others" and type it (required);
+ enter ADVERSE PARTY (optional)
    ▼
- Enter DATE (YYYY-MM-DD) and START TIME (24-hour HH:MM)
+ Pick the DATE from the calendar (shown as YYYY-MM-DD; days before today cannot be
+ chosen) and enter START TIME (24-hour HH:MM)
    ▼
+ [Book Appointment]
+   ▼
+ ◇ A required field blank? ◇── Yes ─► warning naming the field; the cursor goes there ─► STOP
+   ▼ No
  ◇ Conflict of interest? ◇── Yes ─► Warning listing each match:
    │ No                              the adverse party has the name of a client, or
    │                                 this client was an adverse party before
@@ -151,7 +157,8 @@ Every button follows the same path. The window never touches the database direct
    ▼
  Save with status "Pending"; the service's fee and duration are copied in
    ▼
- Show "Appointment booked" ─► END
+ Show "Appointment booked" with the reference, client, service, legal matter,
+ date, time, fee and status; the new appointment is selected in the table ─► END
 ```
 
 The manager checks for conflicts again when saving, so a conflict that appears between
@@ -168,20 +175,26 @@ the warning and the save is still refused.
  ◇ Fully paid? ◇── Yes ─► Record Payment is greyed out ─► END
    ▼ No
  Enter AMOUNT, choose METHOD (Cash, Check, Bank Transfer, E-Wallet),
- enter OR NUMBER and optional notes
+ optional notes. The OR number is not typed: the form shows "Assigned
+ automatically when the payment is saved".
    ▼
- ◇ Amount a valid peso amount above zero? ◇── No ─► warning ─► STOP
+ ◇ Amount or method blank?                ◇── Yes ─► warning naming the field ─► STOP
+ ◇ Amount a valid peso amount above zero? ◇── No  ─► warning ─► STOP
    ▼ Yes
- Confirm: amount, method, OR number, balance before the payment,
-          "A saved payment cannot be edited or deleted."
-   ▼ Yes
- ◇ OR number valid and never used before? ◇── No ─► warning ─► STOP
- ◇ Appointment cancelled?                 ◇── Yes ─► warning ─► STOP
- ◇ Amount more than the balance?          ◇── Yes ─► warning ─► STOP
-   ▼
- Save the payment, dated now
+ Confirm: amount, method, the OR number this payment will get (assigned
+          automatically), balance before the payment,
+          "A saved payment cannot be edited or deleted."           ◄──────────┐
+   ▼ Yes                                         (No ─► nothing saved ─► STOP)│
+ ◇ Appointment cancelled?                 ◇── Yes ─► warning ─► STOP          │
+ ◇ Amount more than the balance?          ◇── Yes ─► warning ─► STOP          │
+   ▼                                                                          │
+ In the same locked transaction: work out the next OR number (OR-0001, …)     │
+ ◇ Same number as the one just confirmed? ◇── No ─► nothing saved; ask again  │
+   ▼ Yes                                     with the new number and balance ─┘
+ Save the payment with that number, dated now
    ▼
  Recalculate total paid, balance and payment status; show "Payment recorded"
+ with the OR number actually saved, the amount, method and new balance
    ▼
  END
 ```
@@ -195,8 +208,11 @@ the warning and the save is still refused.
    ▼
  Enter Page No., Doc. No., date, time, notarial act, document title, principals'
  names and addresses, identity (personally known and/or evidence of identity),
- witnesses, notarial fee, place, linked appointment (optional), remarks
+ witnesses, fee basis (Regular or Retainer), notarial fee, place, linked appointment
+ (optional), remarks
    ▼
+ ◇ A required field blank? ◇── Yes ─► warning naming the field ─► STOP (nothing asked)
+   ▼ No
  Confirm: "Notarial register entries are permanent. Once saved, they cannot be
           edited or deleted. Do you want to continue?"
    ▼ Yes
@@ -366,12 +382,36 @@ can be retired separately.
 │ email        │        │──────────────────────│          │ act, title       │
 │ address      │        │ account_id PK        │          │ principals       │
 └──────────────┘        │ username, hash, salt │          │ identity, fee    │
-                        └──────────────────────┘          │ appointment_id FK│
+                        └──────────────────────┘          │ fee_basis        │
+                                                          │ appointment_id FK│
                                                           └──────────────────┘
 ```
 
-The schema version is 1 (`PRAGMA user_version`). The `accounts` table is part of the
+The schema version is 2 (`PRAGMA user_version`). The `accounts` table is part of the
 schema but no screen uses it; the program has no login.
+
+**Schema versions and upgrades.** Version 1 was the first released schema. Version 2 adds
+one column, `notarial_register.fee_basis` (`Regular` or `Retainer`). When the program
+starts with a version 1 database, `init_db()` adds the column with `ALTER TABLE … ADD
+COLUMN` and sets the version to 2, all in one transaction: every existing record is kept,
+and if the upgrade fails nothing is changed. Entries saved before the upgrade keep an
+empty fee basis (`NULL`) and show "Not recorded"; every new entry must have one. The
+permanent-entry triggers are not affected (they stop row changes, not new columns).
+
+**OR numbers.** `receipt_number` is filled by `transaction_manager.next_or_number()` inside
+the same `BEGIN IMMEDIATE` transaction that saves the payment: `OR-` followed by the next
+number, at least four digits (`OR-0001`, `OR-0002`, … `OR-10000`). Numbers typed by hand
+in older databases in the same `OR-<digits>` form are counted, so the sequence continues
+after them; other old numbers are kept as they are. The `UNIQUE` rule still refuses a
+repeated number.
+
+**The number shown is the number saved.** The payment question shows
+`next_or_number()`, and the window passes that number to `record_payment()` as
+`confirmed_or_number`. Inside the locked transaction the manager works the number out
+again; if another payment (for example from a second copy of Schedryn) took it in the
+meantime, it raises `OrNumberChanged` (a `ValueError`) and saves nothing, and the window
+asks again with the new number. The confirmed number is only compared: the caller cannot
+choose a number.
 
 **Allowed values** (one list each in `database.py`, used by both the `CHECK` rules and the
 drop-down lists):
@@ -382,6 +422,7 @@ drop-down lists):
 | Service categories | Consultation · Notarial Service · Document Preparation · Document Review · Legal Representation |
 | Payment methods | Cash · Check · Bank Transfer · E-Wallet |
 | Notarial acts | Acknowledgment · Jurat · Oath / Affirmation · Signature Witnessing · Copy Certification · Other |
+| Notarial fee bases | Regular · Retainer |
 | Appointment statuses | Pending · Confirmed · Completed · Cancelled |
 
 **Starting legal services** (added only when the services table is empty): Legal
@@ -436,6 +477,7 @@ clock, not the database.
 ```text
 Schedryn/                                   project root
 ├── requirements.txt                        PyQt6==6.12.1
+├── run_schedryn.bat                        double-click launcher (uses .venv)
 ├── .venv/                                  virtual environment (not in Git)
 └── Legal_Management_System/legal_management_system/
     ├── main.py                             start here
@@ -524,7 +566,7 @@ Cambria and Times New Roman.
 | Table heading | 9 | Bold | "Legal Matter" |
 | Small text | 9 | Regular | Header date, status bar, value captions |
 | Card caption | 8 | Bold | "TODAY'S APPOINTMENTS" |
-| Hint | 8 | Regular | "YYYY-MM-DD, for example 2026-12-08" |
+| Hint | 8 | Regular | "Click the calendar to choose; YYYY-MM-DD" |
 | Tagline | 7 | Bold | "LAW OFFICE" under the wordmark |
 
 ## 3.5 Layout and Spacing
@@ -592,8 +634,16 @@ yet. Add one with the form.").
 - Label on the left, field on the right; required fields marked with `*`.
 - Text boxes: white, grey border, **blue border when selected**.
 - Drop-down lists for choices (client, service, client type, category, method, notarial act,
-  appointment); only listed values can be chosen, and the mouse wheel never changes a
-  choice by accident.
+  fee basis, appointment); only listed values can be chosen, and the mouse wheel never
+  changes a choice by accident.
+- **List with "Others"** (legal matter): choosing "Others" shows a text box under the list
+  for a value that is not listed; the box is hidden otherwise, and is required while
+  "Others" is chosen.
+- **Date fields** (booking date, reschedule date) show the date as `YYYY-MM-DD` with a
+  calendar icon; clicking it opens a month calendar with a navy title bar. Days before
+  today are greyed out and cannot be chosen.
+- Values the program fills in itself (the OR number) are shown as read-only text, not as a
+  text box.
 - "Find appointment" search boxes above the appointment lists narrow the list as you type
   ("1 of 4 appointments match") without choosing anything.
 - Hints in small grey text under fields that need a format.
@@ -613,8 +663,16 @@ Register. The open tab is white with navy text; the others are light grey with g
 | Successful action | Message in the status bar, and an information window after booking, recording a payment, saving a notarial entry or confirming a fully paid appointment |
 
 **Message style:** short, plain sentences that say what went wrong and how to fix it, for
-example *"Amount must be an amount in pesos with at most two decimal places (example: 1500
-or 1,500.50)."*
+example *"Client is required. Please select a client before booking the appointment."* or
+*"Payment amount must be greater than zero."* A blank required field is reported before
+any question is asked, and the cursor is put in that field. A message window is never
+empty: if no detail is available it says so.
+
+**Message windows in Windows dark mode.** All information, warning, error and Yes/No
+windows are built by one function, `make_message_box()`, which gives them their own light
+style (white background, `TEXT_DARK` text, white buttons, the default button in `ACCENT`).
+At start-up `apply_light_theme()` also asks Qt for the light colour scheme and sets a
+light palette, so the text stays readable whether Windows is in light or dark mode.
 
 ## 3.8 Accessibility Notes
 
@@ -662,9 +720,17 @@ or 1,500.50)."*
 
 ## 4.4 Appointments (Appointment Management tab)
 
-- **Booking form:** client\*, legal service\* (the hint shows its fee and duration), legal
-  matter\* (up to 500 characters), adverse party (up to 200 characters; checked for
-  conflicts of interest), date\* (`YYYY-MM-DD`), start time\* (24-hour `HH:MM`).
+- **Booking form ("New Appointment"):** client\*, legal service\* (the hint shows its fee
+  and duration), legal matter\* (chosen from a list of common matters, or "Others" with the
+  matter typed in; up to 500 characters), adverse party (up to 200 characters; checked for
+  conflicts of interest), date\* (calendar picker, `YYYY-MM-DD`), start time\* (24-hour
+  `HH:MM`). The button is **Book Appointment**.
+- **Legal matter list:** Annulment / Family Law Matter · Collection of Sum of Money ·
+  Contract Drafting or Review · Criminal Complaint · Estate Settlement / Inheritance ·
+  Labor / Employment Concern · Land Title / Property Concern · Lease or Rental Concern ·
+  Preparation of Affidavit · Sale of Property (Deed of Sale) · Special Power of Attorney ·
+  Others. The matter is still saved as text, so older appointments with any wording are
+  shown unchanged.
 - **Rules:** office hours 08:00–17:00 and the whole appointment must fit; no past dates or
   past times today; no overlap with another Pending or Confirmed appointment; conflict of
   interest asked about first (section 1.3).
@@ -672,7 +738,7 @@ or 1,500.50)."*
   status; **search** by client name or reference, **filter** by date.
 - **Details panel** for the selected appointment: client, service, date and time, legal
   matter, adverse party, fee, total paid, balance, payment status and conflict check.
-- **Actions:** Reschedule (new date and time, same rules as booking), Confirm, Complete,
+- **Actions:** Reschedule (new date from the calendar and time, same rules as booking), Confirm, Complete,
   Cancel Appointment. Buttons that do not apply to the status are greyed out. When an
   appointment cannot be cancelled, a note under the buttons says why.
 
@@ -681,10 +747,15 @@ or 1,500.50)."*
 - **Payment Summary:** a "Find appointment" box and the appointment list (cancelled
   appointments are not listed), then the reference, client, service, appointment status,
   fee, total paid, balance and payment status.
-- **Record Payment:** amount\*, payment method\*, OR number\* (letters, digits, `-` and `/`,
-  up to 30 characters; never used before), notes (up to 500 characters). The method stays
-  chosen for the next payment. Record Payment is greyed out once the appointment is fully
-  paid ("Fully paid: there is no balance left to pay.").
+- **Record Payment:** amount\*, payment method\*, notes (up to 500 characters). The **OR
+  number** line is read only ("Assigned automatically when the payment is saved"): the
+  program gives the next number (`OR-0001`, `OR-0002`, …) when the payment is saved. The
+  confirmation question shows the number the payment will get, and the payment is saved
+  only with that number; if another payment took it first, nothing is saved and the
+  question is asked again with the new number. The success message and the Payment
+  History show the same number. The method stays chosen for the next payment.
+  Record Payment is greyed out once the appointment is fully paid ("Fully paid: there is
+  no balance left to pay.").
 - Partial payments are allowed; a payment may not be more than the balance. Payments are
   dated when they are saved and cannot be edited or deleted.
 - **Payment History:** date and time, OR number, amount, appointment, client, method and
@@ -696,8 +767,13 @@ or 1,500.50)."*
 - **Form:** Book No.\* (text, e.g. `12` or `XII`), Series\* (the year), Page No.\* and
   Doc. No.\* (whole numbers above zero), entry date\* and time\*, notarial act\*, document
   title\*, principal names\* and addresses\*, "Personally known to me", evidence of identity
-  (required if not personally known), witnesses, notarial fee\*, place\*, linked
-  appointment (optional; cancelled ones are not listed), remarks (required for "Other").
+  (required if not personally known), witnesses, fee basis\* (**Regular**: paid by the
+  principal for this act; **Retainer**: charged to the client's retainer agreement),
+  notarial fee\* (above zero for both), place\*, linked appointment (optional; cancelled
+  ones are not listed), remarks (required for "Other").
+- The confirmation and the success message show the fee with its basis, for example
+  "₱300.00 (Retainer)". Entries saved before version 2 show the fee basis as "Not
+  recorded".
 - **Next Doc. No.** suggests the next unused number for the Book and Series; any other
   unused number may be typed instead.
 - **Table:** date, time, Doc. No., Book No., Series, act, document title, principals, fee and
@@ -726,9 +802,35 @@ Python.
 
 ## 5.2 Launch the Application
 
+**With the virtual environment activated** (the documented command):
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+python .\Legal_Management_System\legal_management_system\main.py
+```
+
+If PowerShell refuses to run `Activate.ps1` ("running scripts is disabled"), allow it for
+this window only with `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`, or use
+one of the two forms below, which need no activation.
+
+**Without activating** (calls the environment's Python directly):
+
 ```powershell
 .\.venv\Scripts\python.exe .\Legal_Management_System\legal_management_system\main.py
 ```
+
+**With the launcher** (from PowerShell, or double-click `run_schedryn.bat` in File
+Explorer):
+
+```powershell
+.\run_schedryn.bat
+```
+
+The launcher finds `.venv` and `main.py` from its own folder, so it works from any current
+folder. It only starts the program; it never runs the tests. If `.venv` is missing it says
+how to create it (section 5.1) and waits for a key instead of closing at once. If PyQt6 is
+not installed in the Python being used, `main.py` stops with a message that gives the
+install command instead of a traceback.
 
 The program uses `Legal_Management_System/legal_management_system/data/schedryn.db`
 (found from the program's own folder, whatever folder the terminal is in). The first run
@@ -759,3 +861,49 @@ $env:PYTHONPATH = ".\Legal_Management_System\legal_management_system"
   program with a real mouse and keyboard.
 - One start-up test runs `main.main()` in a separate Python process to check that the
   program starts and closes on its own.
+- The dialog tests draw every kind of message window under a simulated Windows dark-mode
+  palette and measure the text colour against the background. This is a simulation: a
+  check on a real Windows computer switched to dark mode is the manual step in 5.4.
+- Expected result at this revision: `Ran 528 tests`, `OK` (no failures, errors or skips).
+
+## 5.4 Manual Test Steps
+
+Use a separate database (section 5.2) so test records do not mix with real ones. The
+labels below are the ones on screen.
+
+**Book an appointment**
+1. Sidebar → **Appointment Management** → **Clients** tab: add a client if there is none.
+2. **Appointments** tab → **New Appointment** form.
+3. Press **Book Appointment** with the form empty. Expected: "Client is required. Please
+   select a client before booking the appointment." and the cursor in the Client list.
+4. Choose the client and a legal service.
+5. Legal matter: choose **Others**. A text box appears under the list. Press **Book
+   Appointment** with it empty. Expected: a message asking you to type the legal matter.
+   Type a matter (or choose a listed one: the box disappears).
+6. Date: click the calendar icon and choose a day. Days before today are grey and cannot
+   be chosen. Start time: type e.g. `09:30`.
+7. Press **Book Appointment**. Expected: "Appointment booked" listing the reference
+   (`APT-…`), client, service, legal matter, date, time, fee and status Pending; the new
+   row is selected in the table.
+
+**Record a payment**
+1. Sidebar → **Transaction Management** → choose the appointment.
+2. The **OR number** line reads "Assigned automatically when the payment is saved" and
+   cannot be typed in.
+3. Enter amount `0` and press **Record Payment**. Expected: "Payment amount must be
+   greater than zero."
+4. Enter a valid amount, choose a method, press **Record Payment**. The question shows
+   "OR number: OR-0001 (assigned automatically)" for the first payment. Choose **Yes**.
+   Expected: "Payment recorded successfully for APT-…" with the same OR number, the
+   amount, method and new balance; the same OR number in **Payment History**.
+
+**Notarial entry with a retainer**
+1. **Appointment Management** → **Notarial Register** tab; fill the entry.
+2. Fee basis: choose **Retainer**; the hint reads "Charged to the client's retainer
+   agreement". Enter the notarial fee and press **Save Entry** → **Yes**. Expected: the
+   entry is saved and the message shows the fee with "(Retainer)".
+
+**Dark mode**
+1. Windows Settings → Personalization → Colors → **Choose your mode: Dark**.
+2. Start Schedryn and trigger a warning (step 3 of booking) and a Yes/No question (Exit).
+   Expected: dark text on a white window, readable buttons.

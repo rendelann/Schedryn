@@ -20,7 +20,8 @@ ENTRY_KEYS = {
     "entry_id", "book_no", "page_no", "doc_no", "series_year", "entry_date",
     "entry_time", "notarial_act", "document_title", "principal_names",
     "principal_addresses", "personally_known", "competent_evidence", "witnesses",
-    "fee_centavos", "place", "appointment_id", "remarks", "appointment_reference",
+    "fee_centavos", "fee_basis", "place", "appointment_id", "remarks",
+    "appointment_reference",
 }
 
 
@@ -90,6 +91,7 @@ class CreateEntryTests(NotarialTestCase):
         self.assertEqual(entry["competent_evidence"], "Passport P1234567A")
         self.assertEqual(entry["witnesses"], "Ben Reyes; Carla Dizon")
         self.assertEqual(entry["fee_centavos"], 150050)
+        self.assertEqual(entry["fee_basis"], "Regular")
         self.assertEqual(entry["remarks"], "First copy")
         self.assertIsNone(entry["appointment_id"])
         self.assertIsNone(entry["appointment_reference"])
@@ -244,6 +246,28 @@ class IdentityAndFeeTests(NotarialTestCase):
     def test_invalid_fees_are_rejected(self):
         self.assert_rejected({repr(text): {"fee_text": text} for text in
                               ["0", "0.00", "-5", "abc", "12.345", "1,50", "₱300"]})
+
+    def test_fee_basis_regular_or_retainer(self):
+        for basis in ("Regular", "Retainer", "  Retainer  "):
+            with self.subTest(basis):
+                entry = self.add_numbered(fee_basis=basis, fee_text="500")
+                self.assertEqual(entry["fee_basis"], basis.strip())
+                self.assertEqual(entry["fee_centavos"], 50000)
+
+    def test_a_retainer_entry_still_needs_a_fee(self):
+        self.assert_rejected({repr(text): {"fee_basis": "Retainer", "fee_text": text}
+                              for text in ["", "0", "-1"]})
+
+    def test_fee_basis_is_required_and_must_be_listed(self):
+        with self.assertRaises(ValueError) as caught:
+            self.add(fee_basis="  ")
+        self.assertEqual(str(caught.exception),
+                         "Fee basis is required. Please choose Regular or Retainer.")
+        with self.assertRaises(ValueError) as caught:
+            self.add(fee_basis="retainer")
+        self.assertIn("Please choose a fee basis from the list", str(caught.exception))
+        self.assert_rejected({repr(text): {"fee_basis": text}
+                              for text in ["", "Free", "Pro bono", "RETAINER"]})
 
 
 # ---------------------------------------------------------------------------

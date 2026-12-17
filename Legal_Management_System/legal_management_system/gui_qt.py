@@ -22,8 +22,15 @@ Rules (Schedryn.md, sections 1.2 and 2.3):
 - Actions go through SchedrynApp.run_action(): a ValueError (invalid input or
   a broken rule) is shown as a warning, a database problem (sqlite3.Error) as
   an error. Either way nothing is saved and the form keeps what was typed.
+- Before saving, every form's required fields are checked
+  (SchedrynApp.check_required): a blank one is named in a warning that says
+  what to enter, and the cursor is put in it. The managers still check
+  everything again when saving.
 - Questions and messages go through ask_yes_no(), show_info(),
-  show_warning() and show_error(), so every dialog looks the same.
+  show_warning() and show_error(), so every dialog looks the same. Each
+  dialog has its own colours (dialog_style_sheet), and main.py gives the
+  program a light palette (apply_light_theme), so the text stays readable
+  when Windows uses dark mode.
 - main.py creates the QApplication, opens the one database connection, passes
   it in and closes it.
 """
@@ -37,15 +44,16 @@ from collections.abc import Callable
 from datetime import date, datetime, time, timedelta
 from typing import Any
 
-from PyQt6.QtCore import QEvent, QObject, QPointF, QRectF, QSize, Qt, QTimer
+from PyQt6.QtCore import QDate, QEvent, QObject, QPointF, QRectF, QSize, Qt, QTimer
 from PyQt6.QtGui import (QCloseEvent, QColor, QFont, QFontDatabase, QFontMetricsF,
-                         QGuiApplication, QPainter, QPainterPath, QPen, QTextCharFormat,
-                         QTextCursor, QWheelEvent)
-from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox,
-                             QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-                             QMainWindow, QMessageBox, QPushButton, QScrollArea,
-                             QSizePolicy, QStackedWidget, QTableWidget, QTableWidgetItem,
-                             QTabWidget, QTextEdit, QVBoxLayout, QWidget)
+                         QGuiApplication, QIcon, QPainter, QPainterPath, QPalette, QPen,
+                         QPixmap, QTextCharFormat, QTextCursor, QWheelEvent)
+from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCalendarWidget, QCheckBox,
+                             QComboBox, QDateEdit, QFrame, QGridLayout, QHBoxLayout,
+                             QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
+                             QScrollArea, QSizePolicy, QStackedWidget, QTableWidget,
+                             QTableWidgetItem, QTabWidget, QTextEdit, QToolButton,
+                             QVBoxLayout, QWidget)
 
 import appointment_manager
 import client_manager
@@ -78,6 +86,7 @@ TEXT_MUTED = "#6B7280"     # captions, hints, dates, status bar
 ROW_STRIPE = "#F7F8FB"     # every second table row
 ROW_SELECTED = "#D6E2F7"   # selected table row
 EXIT_TEXT = "#F5A3A3"      # "Exit" in light red on the navy sidebar
+TEXT_DISABLED = "#9CA3AF"  # greyed-out text (and days before the earliest date)
 
 # Status -> text colour. The status word is always shown too.
 STATUS_COLOURS = {
@@ -117,6 +126,10 @@ DAY_CHECK_MAX_MS = 5 * 60 * 1000
 
 WARNING_TITLE = "Please check your input"
 DATABASE_ERROR_TITLE = "Database error"
+# Shown instead of an empty message, so a dialog is never blank.
+NO_DETAILS_MESSAGE = "No further details are available."
+NO_DETAILS_WARNING = ("Some information is missing or not valid, so nothing was saved. "
+                      "Please check the form and try again.")
 ERROR_LOG_NAME = "data/error_log.txt"       # as shown to the user (see file_handler)
 
 # Branding
@@ -227,7 +240,79 @@ def style_sheet(family: str) -> str:
         border: 1px solid {BORDER}; border-bottom: none; padding: 6px 14px; }}
     QTabBar::tab:selected {{ background: {WHITE}; color: {NAVY}; }}
     QTextEdit {{ background: {WHITE}; border: 1px solid {BORDER}; }}
+
+    QDateEdit {{ background: {WHITE}; border: 1px solid {BORDER}; border-radius: 2px;
+        padding: 4px 6px; min-height: 18px; }}
+    QDateEdit:focus {{ border-color: {ACCENT}; }}
+    QDateEdit::drop-down {{ subcontrol-origin: border; subcontrol-position: center right;
+        width: {DateField.BUTTON_WIDTH}px; border: none; border-left: 1px solid {BORDER}; }}
+    QDateEdit::down-arrow {{ image: none; width: 0; height: 0; }}
+
+    QCalendarWidget QWidget {{ background: {WHITE}; color: {TEXT_DARK}; }}
+    QCalendarWidget QWidget#qt_calendar_navigationbar {{ background: {NAVY}; }}
+    QCalendarWidget QToolButton {{ background: transparent; color: {WHITE};
+        font-weight: bold; padding: 4px 8px; border: none; }}
+    QCalendarWidget QToolButton:hover {{ background: {NAVY_LIGHT}; }}
+    QCalendarWidget QMenu {{ background: {WHITE}; color: {TEXT_DARK}; }}
+    QCalendarWidget QSpinBox {{ background: {WHITE}; color: {TEXT_DARK}; }}
+    QCalendarWidget QAbstractItemView {{ background: {WHITE}; color: {TEXT_DARK};
+        selection-background-color: {ACCENT}; selection-color: {WHITE}; }}
+    QCalendarWidget QAbstractItemView:disabled {{ color: {TEXT_DISABLED}; }}
     """
+
+
+def dialog_style_sheet(family: str) -> str:
+    """
+    The look of every message and question. A dialog's colours are set on the
+    dialog itself, so its text is dark on white whatever the Windows colour
+    mode: under dark mode the window's dark text would otherwise be drawn on
+    the dark background Windows gives dialogs, and could not be read. Also
+    used for dialogs shown before the window exists (start-up errors).
+    """
+    return f"""
+    QMessageBox {{ background: {WHITE}; }}
+    QMessageBox QLabel {{ font-family: "{family}"; font-size: 10pt; color: {TEXT_DARK};
+        background: transparent; }}
+    QMessageBox QPushButton {{ font-family: "{family}"; font-size: 10pt;
+        background: {WHITE}; color: {TEXT_DARK}; border: 1px solid {BORDER};
+        border-radius: 3px; padding: 5px 18px; min-width: 64px; min-height: 20px; }}
+    QMessageBox QPushButton:hover, QMessageBox QPushButton:pressed {{
+        background: {BACKGROUND}; }}
+    QMessageBox QPushButton:focus {{ border-color: {ACCENT}; }}
+    QMessageBox QPushButton:default {{ border: 1px solid {ACCENT}; color: {ACCENT};
+        font-weight: bold; }}
+    """
+
+
+def light_palette() -> QPalette:
+    """Schedryn's colours as a light palette, for everything the style sheet
+    does not colour itself (pop-up lists, scroll bars, the calendar, dialogs)."""
+    palette = QPalette()
+    roles = QPalette.ColorRole
+    for role, colour in ((roles.Window, WHITE), (roles.WindowText, TEXT_DARK),
+                         (roles.Base, WHITE), (roles.AlternateBase, ROW_STRIPE),
+                         (roles.Text, TEXT_DARK), (roles.Button, BACKGROUND),
+                         (roles.ButtonText, TEXT_DARK), (roles.BrightText, WHITE),
+                         (roles.Highlight, ACCENT), (roles.HighlightedText, WHITE),
+                         (roles.ToolTipBase, WHITE), (roles.ToolTipText, TEXT_DARK),
+                         (roles.PlaceholderText, TEXT_MUTED), (roles.Link, ACCENT)):
+        palette.setColor(role, QColor(colour))
+    for role in (roles.WindowText, roles.Text, roles.ButtonText):
+        palette.setColor(QPalette.ColorGroup.Disabled, role, QColor(TEXT_DISABLED))
+    return palette
+
+
+def apply_light_theme(application: QApplication) -> None:
+    """
+    Schedryn is designed light (navy, gold and white). Ask Qt for the light
+    colour scheme and give the program a light palette, so that Windows dark
+    mode cannot put light-designed text on a dark background. (main.py calls
+    this once, when the Qt application is made.)
+    """
+    hints = application.styleHints()
+    if hasattr(hints, "setColorScheme"):           # Qt 6.8 and later
+        hints.setColorScheme(Qt.ColorScheme.Light)
+    application.setPalette(light_palette())
 
 
 def set_role(widget: QWidget, role: str) -> QWidget:
@@ -283,27 +368,48 @@ def matching_choices(choices: list[str], search_text: str) -> list[str]:
 # Dialogs: every question and message goes through these four functions
 # ---------------------------------------------------------------------------
 
+def make_message_box(parent: QWidget | None, icon: QMessageBox.Icon, title: str,
+                     message: str,
+                     buttons: QMessageBox.StandardButton = QMessageBox.StandardButton.Ok,
+                     default: QMessageBox.StandardButton | None = None) -> QMessageBox:
+    """
+    A message box in Schedryn's colours (dialog_style_sheet), ready to show.
+    The message is shown exactly as written (plain text, so a name such as
+    "A <B> & C" is not read as formatting) and is never blank.
+    """
+    text = message if message.strip() else NO_DETAILS_MESSAGE
+    box = QMessageBox(icon, title, text, buttons, parent)
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    box.setStyleSheet(dialog_style_sheet(font_family()))
+    if default is not None:
+        box.setDefaultButton(default)
+    return box
+
+
 def ask_yes_no(parent: QWidget | None, title: str, message: str,
                warning: bool = False) -> bool:
     """A Yes/No question; No is the default answer. True if Yes was chosen."""
-    box = QMessageBox(QMessageBox.Icon.Warning if warning else QMessageBox.Icon.Question,
-                      title, message,
-                      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                      parent)
-    box.setDefaultButton(QMessageBox.StandardButton.No)
+    box = make_message_box(parent,
+                           QMessageBox.Icon.Warning if warning else QMessageBox.Icon.Question,
+                           title, message,
+                           QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                           default=QMessageBox.StandardButton.No)
     return box.exec() == QMessageBox.StandardButton.Yes
 
 
 def show_info(parent: QWidget | None, title: str, message: str) -> None:
-    QMessageBox.information(parent, title, message)
+    """What was done (for example "Appointment booked")."""
+    make_message_box(parent, QMessageBox.Icon.Information, title, message).exec()
 
 
 def show_warning(parent: QWidget | None, title: str, message: str) -> None:
-    QMessageBox.warning(parent, title, message)
+    """Invalid input or a broken rule: nothing was saved."""
+    make_message_box(parent, QMessageBox.Icon.Warning, title, message).exec()
 
 
 def show_error(parent: QWidget | None, title: str, message: str) -> None:
-    QMessageBox.critical(parent, title, message)
+    """A problem that is not the user's input (database, start-up)."""
+    make_message_box(parent, QMessageBox.Icon.Critical, title, message).exec()
 
 
 # ---------------------------------------------------------------------------
@@ -572,6 +678,193 @@ class ChoiceBox(QComboBox):
         self.setCurrentIndex(self.findText(text) if text else -1)
 
 
+class ChoiceWithOther(QWidget):
+    """
+    A drop-down list of common values with an "Others" choice last. Choosing
+    Others shows a text box under the list for any other value; otherwise the
+    box is hidden and not used.
+
+    For a form it behaves like one text box: text() is the value to save (the
+    chosen value, or what was typed under Others; '' when nothing is chosen),
+    and setText() chooses a listed value, or chooses Others and puts any other
+    text in the box, so a value that is not listed is never lost.
+    """
+
+    def __init__(self, choices: tuple[str, ...] | list[str], other: str, noun: str,
+                 parent: QWidget | None = None) -> None:
+        """other: the text of the Others choice. noun: what is chosen, in
+        lower case ('legal matter'), for the placeholder and messages."""
+        super().__init__(parent)
+        self.other, self.noun = other, noun
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        self.choice = ChoiceBox(list(choices) + [other])
+        self.other_entry = QLineEdit()
+        self.other_entry.setPlaceholderText("Type the " + noun)
+        layout.addWidget(self.choice)
+        layout.addWidget(self.other_entry)
+        self.choice.currentTextChanged.connect(lambda text: self._show_other_entry())
+        self._show_other_entry()
+
+    def is_other(self) -> bool:
+        return self.choice.currentText() == self.other
+
+    def text(self) -> str:
+        return self.other_entry.text() if self.is_other() else self.choice.currentText()
+
+    def setText(self, text: str) -> None:
+        listed = [value for value in self.choice.values() if value != self.other]
+        if text == "" or text in listed:
+            self.choice.set_text(text)
+            self.other_entry.setText("")
+        else:
+            self.choice.set_text(self.other)
+            self.other_entry.setText(text)
+
+    def _show_other_entry(self) -> None:
+        self.other_entry.setHidden(not self.is_other())
+
+    def missing_message(self) -> str:
+        """What to do when the value is blank (see Form.missing_message)."""
+        name = self.noun[0].upper() + self.noun[1:]
+        if self.is_other():
+            return ("You chose " + self.other + " for the " + self.noun + ". Please type "
+                    "the " + self.noun + " in the box under the list.")
+        return (name + " is required. Please select a " + self.noun + " from the list, "
+                "or choose " + self.other + " and type it in.")
+
+    def focus_target(self) -> QWidget:
+        """Where the cursor goes when the value is missing."""
+        return self.other_entry if self.is_other() else self.choice
+
+
+def draw_calendar_icon(painter: QPainter, area: QRectF) -> None:
+    """A small calendar in Schedryn's colours (a navy page with gold binding
+    tabs, as in the logo) centred in area: the date fields' calendar button."""
+    size = min(area.width(), area.height(), 18.0)
+    left = area.center().x() - size / 2
+    top = area.center().y() - size / 2
+    s = size / 16                                   # drawn on a 16 x 16 grid
+    navy, gold = QColor(NAVY), QColor(GOLD)
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(QPen(navy, max(1.0, 1.2 * s)))
+    painter.setBrush(QColor(WHITE))
+    painter.drawRoundedRect(QRectF(left + 1 * s, top + 3 * s, 14 * s, 12 * s), 2 * s, 2 * s)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(navy)                          # the page's top band
+    painter.drawRect(QRectF(left + 1 * s, top + 3 * s, 14 * s, 3.5 * s))
+    painter.setBrush(gold)                          # binding tabs
+    for x in (4.5, 10.5):
+        painter.drawRoundedRect(QRectF(left + x * s, top + 1 * s, 1.6 * s, 4 * s),
+                                0.6 * s, 0.6 * s)
+    painter.setBrush(navy)                          # the days
+    for row in range(2):
+        for column in range(3):
+            painter.drawRect(QRectF(left + (3.5 + column * 3.4) * s,
+                                    top + (8.5 + row * 3) * s, 2 * s, 1.8 * s))
+    painter.restore()
+
+
+def arrow_icon(pointing_left: bool, colour: str = WHITE) -> QIcon:
+    """A thin chevron (< or >), for the calendar's month buttons on navy."""
+    pixmap = QPixmap(32, 32)                        # drawn at twice the size: sharp
+    pixmap.setDevicePixelRatio(2)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = QPen(QColor(colour), 2)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    tip, back = (5.5, 10.5) if pointing_left else (10.5, 5.5)
+    painter.drawPolyline([QPointF(back, 3.5), QPointF(tip, 8), QPointF(back, 12.5)])
+    painter.end()
+    return QIcon(pixmap)
+
+
+class Calendar(QCalendarWidget):
+    """The pop-up calendar of a DateField. Days that cannot be chosen (before
+    the earliest allowed date) are drawn in grey, so they look unavailable;
+    Qt itself only refuses them."""
+
+    def paintCell(self, painter: QPainter, rect: Any, day: QDate) -> None:
+        if self.minimumDate() <= day <= self.maximumDate():
+            super().paintCell(painter, rect, day)
+            return
+        painter.save()
+        painter.setPen(QColor(TEXT_DISABLED))
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, str(day.day()))
+        painter.restore()
+
+
+class DateField(QDateEdit):
+    """
+    A date picked from a calendar (the calendar button on the right opens it)
+    or typed, always written YYYY-MM-DD, the format the managers read.
+    Days before the earliest allowed date (set_earliest) are greyed out in the
+    calendar and cannot be chosen. As in ChoiceBox, the mouse wheel never
+    changes the date by accident; it scrolls the form instead.
+
+    For a form it behaves like a text box: text() gives 'YYYY-MM-DD' and
+    setText() takes it; setText('') goes back to the earliest allowed date.
+    """
+
+    FORMAT = "yyyy-MM-dd"
+    BUTTON_WIDTH = 26        # the calendar button (see style_sheet)
+    CALENDAR_WIDTH = 330     # the pop-up calendar
+
+    def __init__(self, earliest: date | None = None, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setCalendarPopup(True)
+        self.setDisplayFormat(self.FORMAT)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setToolTip("Choose the date from the calendar, or type it as YYYY-MM-DD")
+        calendar = Calendar()
+        calendar.setVerticalHeaderFormat(QCalendarWidget.VerticalHeaderFormat.NoVerticalHeader)
+        calendar.setGridVisible(False)
+        calendar.setMinimumWidth(self.CALENDAR_WIDTH)  # day names (Mon, Wed) shown whole
+        # Light month arrows on the navy month-and-year bar (see style_sheet).
+        for name, pointing_left in (("qt_calendar_prevmonth", True),
+                                    ("qt_calendar_nextmonth", False)):
+            button = calendar.findChild(QToolButton, name)
+            if button is not None:
+                button.setIcon(arrow_icon(pointing_left))
+        self.setCalendarWidget(calendar)
+        if earliest is not None:
+            self.set_earliest(earliest)
+
+    def set_earliest(self, day: date) -> None:
+        """The first date that can be chosen; an earlier date moves up to it."""
+        self.setMinimumDate(QDate(day.year, day.month, day.day))
+
+    def text(self) -> str:
+        return self.date().toString(self.FORMAT)
+
+    def setText(self, text: str) -> None:
+        """Show a 'YYYY-MM-DD' date ('' = the earliest allowed date). A date
+        that does not exist, or one before the earliest, cannot be shown:
+        the field then keeps (or moves up to) a date that can be chosen."""
+        text = text.strip()
+        if text == "":
+            self.setDate(self.minimumDate())
+            return
+        day = QDate.fromString(text, self.FORMAT)
+        if day.isValid():
+            self.setDate(day)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        event.ignore()                       # passed on to the form around it
+
+    def paintEvent(self, event: Any) -> None:
+        super().paintEvent(event)
+        painter = QPainter(self)
+        draw_calendar_icon(painter, QRectF(self.width() - self.BUTTON_WIDTH, 0,
+                                           self.BUTTON_WIDTH, self.height()))
+        painter.end()
+
+
 class FitScrollArea(QScrollArea):
     """
     A vertical scroll area that is as wide as its content (plus room for the
@@ -654,6 +947,11 @@ class Form:
         self.labels: dict[str, QLabel] = {}
         self.hints: dict[str, QLabel] = {}
         self.values: dict[str, QLabel] = {}      # read-only lines (add_value)
+        self.captions: dict[str, str] = {}       # field captions, without the *
+        self.required: dict[str, bool] = {}      # which fields are marked *
+        # Messages for a required field left blank, where the standard one
+        # (see missing_message) could say more about what to enter.
+        self.required_messages: dict[str, str] = {}
         self._text_keys: list[str] = []          # what get() returns
         self._next_row = 1
 
@@ -672,6 +970,24 @@ class Form:
         self._place(key, caption, required, box, hint)
         return box
 
+    def add_choice_with_other(self, key: str, caption: str, choices: tuple[str, ...],
+                              other: str, required: bool = False,
+                              hint: str = "") -> ChoiceWithOther:
+        """A drop-down list with an Others choice that opens a text box
+        (see ChoiceWithOther); its value is the chosen or typed text."""
+        field = ChoiceWithOther(choices, other, caption.lower())
+        field.setMinimumWidth(FIELD_WIDTH)
+        self._place(key, caption, required, field, hint)
+        return field
+
+    def add_date(self, key: str, caption: str, earliest: date | None = None,
+                 required: bool = False, hint: str = "") -> DateField:
+        """A date chosen from a calendar (see DateField); its value is 'YYYY-MM-DD'."""
+        field = DateField(earliest)
+        field.setMinimumWidth(FIELD_WIDTH)
+        self._place(key, caption, required, field, hint)
+        return field
+
     def _place(self, key: str, caption: str, required: bool, widget: QWidget,
                hint: str) -> None:
         self._place_widget(key, caption, required, widget, hint)
@@ -681,6 +997,8 @@ class Form:
     def _place_widget(self, key: str, caption: str, required: bool, widget: QWidget,
                       hint: str) -> None:
         """Put a caption and a widget on the next row, and a hint under it."""
+        self.captions[key] = caption
+        self.required[key] = required
         self.labels[key] = label(caption + (" *" if required else ""))
         self.grid.addWidget(self.labels[key], self._next_row, 0)
         self.grid.addWidget(widget, self._next_row, 1)
@@ -709,6 +1027,8 @@ class Form:
         layout.addStretch(1)
         self._place_widget(key, caption, required, row, hint)
         self.labels[second_key] = second_label
+        self.captions[second_key] = second_caption
+        self.required[second_key] = required
         self.fields[key], self.fields[second_key] = first, second
         self._text_keys += [key, second_key]
         return layout
@@ -801,6 +1121,38 @@ class Form:
     def set_required(self, key: str, caption: str, required: bool) -> None:
         """Show or remove a field's * when whether it is required changes."""
         self.labels[key].setText(caption + (" *" if required else ""))
+        self.captions[key] = caption
+        self.required[key] = required
+
+    # --- required fields -------------------------------------------------------
+
+    def missing_field(self) -> str | None:
+        """The first required (*) field, in form order, that is blank; None
+        when every required field is filled in."""
+        for key in self._text_keys:
+            if self.required.get(key) and self.value(key).strip() == "":
+                return key
+        return None
+
+    def missing_message(self, key: str) -> str:
+        """Names the blank required field and says what to enter."""
+        if key in self.required_messages:
+            return self.required_messages[key]
+        widget = self.fields[key]
+        if isinstance(widget, ChoiceWithOther):
+            return widget.missing_message()
+        name = self.captions[key].split(" (")[0]          # "Fee (₱)" -> "Fee"
+        if isinstance(widget, QComboBox):
+            return name + " is required. Please choose one from the " + name + " list."
+        return name + " is required. Please fill in the " + name + " field."
+
+    def focus_field(self, key: str) -> None:
+        """Put the cursor in a field (scrolled into view if the form scrolls)."""
+        widget = self.fields[key]
+        target = widget.focus_target() if isinstance(widget, ChoiceWithOther) else widget
+        if self.scroll_area is not None:
+            self.scroll_area.ensureWidgetVisible(target)
+        target.setFocus()
 
 
 class ChoiceFilter:
@@ -1075,6 +1427,9 @@ class ClientsTab(EditableListTab):
                             hint="e.g. 0917 123 4567 or (02) 8123 4567")
         self.form.add_entry("email", "E-mail")
         self.form.add_entry("address", "Address")
+        self.form.required_messages["contact"] = (
+            "Contact is required. Please enter a mobile or landline number "
+            "(for example 0917 123 4567 or (02) 8123 4567).")
         self.add_button = make_button("Add Client", self.add, "primary")
         self.save_button = make_button("Save Changes", self.save_changes)
         self.clear_button = make_button("Clear", self.clear)
@@ -1187,6 +1542,8 @@ class ClientsTab(EditableListTab):
             self.app.show_warning("A client is open for editing. Use Save Changes, "
                                   "or Cancel Edit to start a new client.")
             return
+        if not self.app.check_required(self.form):
+            return                                  # warning shown; form kept as typed
         values = self.form.get()
         client = self.app.run_action(
             client_manager.add_client, self.app.connection, values["name"],
@@ -1202,6 +1559,8 @@ class ClientsTab(EditableListTab):
 
     def save_changes(self) -> None:
         if self.selected_id is None:
+            return
+        if not self.app.check_required(self.form):
             return
         values = self.form.get()
         client = self.app.run_action(
@@ -1256,6 +1615,11 @@ class ServicesTab(EditableListTab):
                             hint="In pesos, e.g. 1500 or 1,500.50")
         self.form.add_entry("duration", "Duration", required=True,
                             hint="In minutes, e.g. 60")
+        self.form.required_messages.update({
+            "fee": "Fee is required. Please enter the fee in pesos "
+                   "(for example 1500 or 1,500.50).",
+            "duration": "Duration is required. Please enter the duration in whole "
+                        "minutes (for example 60)."})
         self.add_button = make_button("Add Service", self.add, "primary")
         self.save_button = make_button("Save Changes", self.save_changes)
         self.clear_button = make_button("Clear", self.clear)
@@ -1325,6 +1689,8 @@ class ServicesTab(EditableListTab):
             self.app.show_warning("A legal service is open for editing. Use Save "
                                   "Changes, or Cancel Edit to start a new service.")
             return
+        if not self.app.check_required(self.form):
+            return
         values = self.form.get()
         service = self.app.run_action(
             service_manager.add_service, self.app.connection, values["name"],
@@ -1338,6 +1704,8 @@ class ServicesTab(EditableListTab):
 
     def save_changes(self) -> None:
         if self.selected_id is None:
+            return
+        if not self.app.check_required(self.form):
             return
         values = self.form.get()
         service = self.app.run_action(
@@ -1429,15 +1797,28 @@ class AppointmentsTab(QFrame):
         service_field = self.form.add_choice("service", "Legal service", (), required=True,
                                              hint=self.NO_SERVICE_HINT)
         service_field.currentTextChanged.connect(lambda text: self._show_service_details())
-        self.form.add_entry("legal_matter", "Legal matter", required=True)
+        self.form.add_choice_with_other(
+            "legal_matter", "Legal matter", appointment_manager.LEGAL_MATTER_CHOICES,
+            appointment_manager.OTHER_LEGAL_MATTER, required=True,
+            hint="Not listed? Choose " + appointment_manager.OTHER_LEGAL_MATTER
+                 + " and type it")
         self.form.add_entry("adverse_party", "Adverse party",
                             hint="Optional; checked for conflicts of interest")
-        self.form.add_entry("date", "Date", required=True,
-                            hint="YYYY-MM-DD, for example 2026-12-08")
+        self.form.add_date("date", "Date", earliest=app.today(), required=True,
+                           hint="Click the calendar to choose; YYYY-MM-DD")
         self.form.add_entry("start_time", "Start time", required=True,
                             hint="24-hour HH:MM; office hours "
                                  + appointment_manager.OFFICE_OPENS + "–"
                                  + appointment_manager.OFFICE_CLOSES)
+        self.form.required_messages.update({
+            "client": "Client is required. Please select a client before booking the "
+                      "appointment. (New clients are added in the Clients tab.)",
+            "service": "Legal service is required. Please select a legal service.",
+            "date": "Appointment date is required. Please select a date.",
+            "start_time": "Start time is required. Please enter a valid start time in "
+                          "24-hour HH:MM format (for example 09:30), within office hours "
+                          + appointment_manager.OFFICE_OPENS + "–"
+                          + appointment_manager.OFFICE_CLOSES + "."})
         self.book_button = make_button("Book Appointment", self.book, "primary")
         self.clear_button = make_button("Clear", self.clear_form)
         add_buttons(self.form.add_button_row(), self.book_button, self.clear_button)
@@ -1498,12 +1879,13 @@ class AppointmentsTab(QFrame):
 
         reschedule, reschedule_layout = hbox(margins=(0, 10, 0, 0), spacing=6)
         reschedule_layout.addWidget(label("Reschedule to"))
-        self.new_date_entry = search_entry(100, self.reschedule)
+        self.new_date_entry = DateField(self.app.today())
+        self.new_date_entry.setFixedWidth(130)
         self.new_time_entry = search_entry(60, self.reschedule)
         self.reschedule_button = make_button("Reschedule", self.reschedule)
         for widget in (self.new_date_entry, self.new_time_entry, self.reschedule_button):
             reschedule_layout.addWidget(widget)
-        reschedule_layout.addWidget(label("YYYY-MM-DD  HH:MM", "hint"))
+        reschedule_layout.addWidget(label("Date from the calendar; time HH:MM", "hint"))
         reschedule_layout.addStretch(1)
         body.addWidget(reschedule, 6, 0, 1, 4)
 
@@ -1526,8 +1908,17 @@ class AppointmentsTab(QFrame):
         """Reload the drop-down lists, the table and the details. What is
         being typed in the form is kept. Stops at the first problem, so a
         database error is reported once."""
+        self._set_earliest_dates()
         if self._load_choices() and self._load_table():
             self._show_details()
+
+    def _set_earliest_dates(self) -> None:
+        """Past days cannot be picked in the calendars (the manager refuses
+        them too). Updated on every refresh, so a window left open overnight
+        moves on to the new day."""
+        today = self.app.today()
+        self.form.fields["date"].set_earliest(today)
+        self.new_date_entry.set_earliest(today)
 
     def _load_choices(self) -> bool:
         connection = self.app.connection
@@ -1700,14 +2091,16 @@ class AppointmentsTab(QFrame):
     # --- booking -----------------------------------------------------------
 
     def book(self) -> None:
+        """Book Appointment: check the form, ask about any possible conflict of
+        interest, save, then select the new appointment and say what was booked."""
+        if not self.app.check_required(self.form):
+            return                                   # warning shown; form kept as typed
         values = self.form.get()
         client_id = self.client_choices.get(values["client"])
         service = self.service_choices.get(values["service"])
-        if client_id is None:
-            self.app.show_warning("Please choose a client.")
-            return
-        if service is None:
-            self.app.show_warning("Please choose a legal service.")
+        if client_id is None or service is None:     # not on the lists (should not happen)
+            self.app.show_warning("Please select the client and the legal service from "
+                                  "their lists, then click Book Appointment again.")
             return
         connection = self.app.connection
 
@@ -1744,10 +2137,16 @@ class AppointmentsTab(QFrame):
         self._load_table()
         self._show_details(reset_reschedule=True)
         show_info(self.app, "Appointment booked",
-                  "Appointment " + reference + " has been booked.\n\n"
-                  + appointment["client_name"] + " · " + appointment["service_name"] + "\n"
-                  + appointment["appointment_date"] + ", " + appointment["start_time"]
-                  + " – " + appointment["end_time"])
+                  "Appointment " + reference + " has been booked successfully.\n\n"
+                  "Client: " + appointment["client_name"] + "\n"
+                  "Legal service: " + appointment["service_name"] + "\n"
+                  "Legal matter: " + appointment["legal_matter"] + "\n"
+                  "Date: " + appointment["appointment_date"] + "\n"
+                  "Time: " + appointment["start_time"] + " – " + appointment["end_time"]
+                  + "\n"
+                  "Fee: " + format_pesos(appointment["fee_centavos"]) + "\n"
+                  "Status: " + appointment["status"] + "\n\n"
+                  "It is now selected in the appointment list.")
 
     def clear_form(self) -> None:
         self.form.clear()
@@ -1863,6 +2262,11 @@ class NotarialRegisterTab(QFrame):
     EVIDENCE_LABEL = "Evidence of identity"
     REMARKS_LABEL = "Remarks"
     OTHER_ACT = "Other"
+    # What each fee basis means, shown under the drop-down list once chosen.
+    FEE_BASIS_HINTS = {"Regular": "Paid by the principal for this notarial act",
+                       "Retainer": "Charged to the client's retainer agreement"}
+    NO_FEE_BASIS_HINT = "Regular fee, or charged to a retainer"
+    NOT_RECORDED = "Not recorded (entry saved before the fee basis was asked)"
 
     def __init__(self, app: SchedrynApp) -> None:
         super().__init__()
@@ -1893,7 +2297,10 @@ class NotarialRegisterTab(QFrame):
             "personally_known", "Identity", "Personally known to me")
         self.form.add_entry("competent_evidence", self.EVIDENCE_LABEL, hint=" ")
         self.form.add_entry("witnesses", "Witnesses")
-        self.form.add_entry("fee", "Notarial fee (₱)", required=True)
+        self.form.add_choice("fee_basis", "Fee basis", database.NOTARIAL_FEE_BASES,
+                             required=True, hint=self.NO_FEE_BASIS_HINT)
+        self.form.add_entry("fee", "Notarial fee (₱)", required=True,
+                            hint="In pesos, e.g. 300 or 1,500.50")
         self.form.add_entry("place", "Place", required=True)
         self.appointment_filter = ChoiceFilter(self.form, "appointment_search",
                                                "Find appointment", "appointments",
@@ -1905,6 +2312,23 @@ class NotarialRegisterTab(QFrame):
         self.form.hints["appointment"].setWordWrap(True)
         link.currentTextChanged.connect(lambda text: self._show_linked_appointment())
         self.form.add_entry("remarks", self.REMARKS_LABEL, hint=" ")
+        self.form.required_messages.update({
+            "series": "Series is required. Please enter the Series year "
+                      "(for example 2026).",
+            "entry_date": "Entry date is required. Please enter the date of the "
+                          "notarial act as YYYY-MM-DD (for example 2026-12-02).",
+            "entry_time": "Entry time is required. Please enter the time of the "
+                          "notarial act in 24-hour HH:MM format (for example 14:30).",
+            "competent_evidence": "Evidence of identity is required when the principal is "
+                                  "not personally known. Please enter the ID presented "
+                                  "(for example: Passport P1234567), or tick \"Personally "
+                                  "known to me\".",
+            "fee_basis": "Fee basis is required. Please choose "
+                         + " or ".join(database.NOTARIAL_FEE_BASES) + ".",
+            "fee": "Notarial fee is required. Please enter the fee in pesos "
+                   "(for example 300 or 1,500.50).",
+            "remarks": "Remarks are required for the act 'Other'. Please name the "
+                       "specific notarial act in Remarks."})
         self.save_button = make_button("Save Entry", self.save_entry, "primary")
         self.clear_button = make_button("Clear", self.clear_form)
         add_buttons(self.form.add_button_row(), self.save_button, self.clear_button)
@@ -1913,6 +2337,9 @@ class NotarialRegisterTab(QFrame):
         self.form.fields["notarial_act"].currentTextChanged.connect(
             lambda text: self._show_requirements())
         self.personally_known_check.toggled.connect(lambda checked: self._show_requirements())
+        self.form.fields["fee_basis"].currentTextChanged.connect(
+            lambda text: self.form.set_hint(
+                "fee_basis", self.FEE_BASIS_HINTS.get(text, self.NO_FEE_BASIS_HINT)))
         columns.addWidget(self.form.panel)
 
         # Search bar, register table and details (right)
@@ -2063,6 +2490,7 @@ class NotarialRegisterTab(QFrame):
              ("Evidence of identity", entry["competent_evidence"] or "None"),
              ("Witnesses", entry["witnesses"] or "None"),
              ("Notarial fee", format_pesos(entry["fee_centavos"])),
+             ("Fee basis", entry["fee_basis"] or self.NOT_RECORDED),
              ("Place", entry["place"]),
              ("Appointment", entry["appointment_reference"] or "None"),
              ("Remarks", entry["remarks"] or "None")])
@@ -2121,13 +2549,19 @@ class NotarialRegisterTab(QFrame):
                             + values["series"].strip() + ". Nothing has been saved.")
 
     def save_entry(self) -> None:
+        # Blank required fields are named before the lawyer is asked to make
+        # the entry permanent; the manager checks everything again.
+        if not self.app.check_required(self.form):
+            return                                   # warning shown; form kept as typed
         values = self.form.get()
         appointment_id = self.appointment_choices.get(values["appointment"])
         summary = ("Doc. No. " + values["doc_no"].strip() + ", Page No. "
                    + values["page_no"].strip() + ", Book No. " + values["book_no"].strip()
                    + ", Series " + values["series"].strip() + "\n"
                    + values["notarial_act"] + " · " + values["document_title"].strip()
-                   + "\n" + values["principal_names"].strip())
+                   + "\n" + values["principal_names"].strip() + "\n"
+                   + "Notarial fee: ₱" + values["fee"].strip() + " (" + values["fee_basis"]
+                   + ")")
         if not ask_yes_no(self.app, "Save notarial register entry",
                           summary + "\n\n" + self.PERMANENT_WARNING, warning=True):
             self.app.set_status("Register entry not saved. Nothing was saved.")
@@ -2144,7 +2578,8 @@ class NotarialRegisterTab(QFrame):
             personally_known=self.personally_known_check.isChecked(),
             competent_evidence=values["competent_evidence"],
             witnesses=values["witnesses"], fee_text=values["fee"],
-            place=values["place"], appointment_id=appointment_id,
+            fee_basis=values["fee_basis"], place=values["place"],
+            appointment_id=appointment_id,
             remarks=values["remarks"], now=self.app.clock())
         if entry is None:
             return                                   # warning shown; form kept as typed
@@ -2162,10 +2597,12 @@ class NotarialRegisterTab(QFrame):
         self._load_table()
         self._show_details()
         show_info(self.app, "Register entry saved",
-                  "The notarial register entry has been saved.\n\n" + citation + "\n"
+                  "The notarial register entry has been saved successfully. It is "
+                  "permanent and cannot be edited or deleted.\n\n" + citation + "\n"
                   + entry["entry_date"] + ", " + entry["entry_time"] + " · "
                   + entry["notarial_act"] + "\n" + entry["document_title"] + "\n"
                   + entry["principal_names"] + "\nFee: " + format_pesos(entry["fee_centavos"])
+                  + " (" + (entry["fee_basis"] or self.NOT_RECORDED) + ")"
                   + "\nAppointment: " + (entry["appointment_reference"] or "None"))
 
     def clear_form(self, keep_book: bool = False) -> None:
@@ -2220,9 +2657,10 @@ class TransactionManagementPage(Page):
     chooser with its payment summary and the Record Payment form; on the
     right, the payment history with its search and filters.
 
-    transaction_manager checks every payment rule (amount, OR number used
-    once, no payments on cancelled appointments, nothing above the balance)
-    when saving. Record Payment is greyed out for a fully paid appointment
+    transaction_manager checks every payment rule (amount, no payments on
+    cancelled appointments, nothing above the balance) when saving, and gives
+    each payment the next OR number itself: the OR number cannot be typed or
+    changed here. Record Payment is greyed out for a fully paid appointment
     only as a hint.
     """
 
@@ -2246,6 +2684,9 @@ class TransactionManagementPage(Page):
                ("payment", "Payment status"))
     NO_APPOINTMENT_NOTE = "Choose an appointment to see its payments."
     FULLY_PAID_NOTE = "Fully paid: there is no balance left to pay."
+    OR_NUMBER_NOTE = "Assigned automatically when the payment is saved"
+    NO_APPOINTMENT_MESSAGE = ("Appointment is required. Please choose an appointment in "
+                              "the Payment Summary list before recording a payment.")
 
     def __init__(self, app: SchedrynApp) -> None:
         super().__init__(app)
@@ -2283,9 +2724,14 @@ class TransactionManagementPage(Page):
                             hint="For example 1500 or 1,500.50")
         self.form.add_choice("method", "Payment method", database.PAYMENT_METHODS,
                              required=True)
-        self.form.add_entry("receipt", "OR number", required=True,
-                            hint="Letters, digits, - and /; for example OR-0001")
+        or_number_line = self.form.add_value("receipt", "OR number")   # read only
+        or_number_line.setText(self.OR_NUMBER_NOTE)
+        set_colour(or_number_line, TEXT_MUTED)
         self.form.add_entry("notes", "Notes")
+        self.form.required_messages.update({
+            "amount": "Payment amount is required. Please enter an amount greater than "
+                      "zero (for example 1500 or 1,500.50).",
+            "method": "Payment method is required. Please select how the client paid."})
         panels_layout.addWidget(self.form.panel)
         self.scroll_area = FitScrollArea(panels, fit_height=True)
         left.addWidget(self.scroll_area)
@@ -2476,36 +2922,56 @@ class TransactionManagementPage(Page):
 
     def record_payment(self) -> None:
         if self.selected_id is None or self.summary is None:
-            self.app.show_warning("Please choose an appointment.")
+            self.app.show_warning(self.NO_APPOINTMENT_MESSAGE)
+            self.summary_form.focus_field("appointment")
             return
+        if not self.app.check_required(self.form):
+            return                                   # warning shown; form kept as typed
         values = self.form.get()
         # Read the amount the same way the manager will, to show it exactly in
         # the confirmation; the manager checks everything again when saving.
         amount = self.app.run_action(validators.validate_money_centavos,
-                                     values["amount"], "Amount")
+                                     values["amount"], "Payment amount")
         if amount is None:
+            self.form.focus_field("amount")
             return
-        summary = self.summary
-        if not ask_yes_no(self.app, "Record payment",
-                          "Record this payment?\n\n"
-                          "Appointment: " + summary["appointment_reference"] + " · "
-                          + summary["client_name"] + "\n"
-                          "Amount: " + format_pesos(amount) + "\n"
-                          "Method: " + values["method"] + "\n"
-                          "OR number: " + values["receipt"].strip() + "\n\n"
-                          "Balance before this payment: "
-                          + format_pesos(summary["balance_centavos"])
-                          + "\n\nA saved payment cannot be edited or deleted."):
-            self.app.set_status("Payment not recorded. Nothing was saved.")
+        # The number this payment will get. The manager generates it again
+        # inside its locked write and saves only if it is this same number, so
+        # the number confirmed here is exactly the number saved.
+        or_number = self.app.run_action(transaction_manager.next_or_number,
+                                        self.app.connection)
+        if or_number is None:
             return
-
-        payment = self.app.run_action(
-            transaction_manager.record_payment, self.app.connection, self.selected_id,
-            values["amount"], values["method"], values["receipt"], values["notes"],
-            now=self.app.clock())
-        if payment is None:
-            return                                   # warning shown; form kept as typed
-        for key in ("amount", "receipt", "notes"):  # the method is kept for the next one
+        note = ""
+        while True:
+            summary = self.summary
+            if not ask_yes_no(self.app, "Record payment",
+                              note + "Record this payment?\n\n"
+                              "Appointment: " + summary["appointment_reference"] + " · "
+                              + summary["client_name"] + "\n"
+                              "Amount: " + format_pesos(amount) + "\n"
+                              "Method: " + values["method"] + "\n"
+                              "OR number: " + or_number + " (assigned automatically)\n\n"
+                              "Balance before this payment: "
+                              + format_pesos(summary["balance_centavos"])
+                              + "\n\nA saved payment cannot be edited or deleted."):
+                self.app.set_status("Payment not recorded. Nothing was saved.")
+                return
+            result = self.app.run_action(self._save_payment, values, or_number)
+            if result is None:
+                return                               # warning shown; form kept as typed
+            if not isinstance(result, transaction_manager.OrNumberChanged):
+                payment = result
+                break
+            # Another payment took the number between the question and the save;
+            # nothing was saved. Ask again with the number it would get now.
+            or_number = result.next_number
+            note = (result.confirmed + " was just used by another payment, so nothing "
+                    "was saved yet.\nThis payment will now receive " + or_number + ".\n\n")
+            self._load_history()
+            if not self._show_summary():
+                return                               # error shown by _show_summary
+        for key in ("amount", "notes"):              # the method is kept for the next one
             self.form.set_value(key, "")
         self.search_entry.setText("")                # so the new payment is listed
         self.date_filter_entry.setText("")
@@ -2516,11 +2982,11 @@ class TransactionManagementPage(Page):
         paid = format_pesos(payment["amount_centavos"])
         self.app.set_status("Payment " + payment["receipt_number"] + " of " + paid
                             + " recorded for " + payment["appointment_reference"] + ".")
-        lines = ["Payment recorded for " + payment["appointment_reference"] + " ("
-                 + payment["client_name"] + ").", "",
+        lines = ["Payment recorded successfully for " + payment["appointment_reference"]
+                 + " (" + payment["client_name"] + ").", "",
+                 "OR number: " + payment["receipt_number"],
                  "Amount: " + paid,
                  "Method: " + payment["payment_method"],
-                 "OR number: " + payment["receipt_number"],
                  "Date: " + payment["payment_date"][:16]]
         if self.summary is not None:
             lines += ["",
@@ -2528,6 +2994,18 @@ class TransactionManagementPage(Page):
                       "Balance: " + format_pesos(self.summary["balance_centavos"]),
                       "Payment status: " + self.summary["payment_status"]]
         show_info(self.app, "Payment recorded", "\n".join(lines))
+
+    def _save_payment(self, values: dict[str, str],
+                      or_number: str) -> dict | transaction_manager.OrNumberChanged:
+        """Save the payment with the confirmed OR number. Returns the saved
+        payment, or the OrNumberChanged refusal (nothing saved) so the caller
+        can ask again; any other refusal goes to run_action as a warning."""
+        try:
+            return transaction_manager.record_payment(
+                self.app.connection, self.selected_id, values["amount"], values["method"],
+                values["notes"], now=self.app.clock(), confirmed_or_number=or_number)
+        except transaction_manager.OrNumberChanged as changed:
+            return changed
 
     def clear_form(self) -> None:
         """Clear the payment fields; the chosen appointment stays."""
@@ -2729,8 +3207,22 @@ class SchedrynApp(QMainWindow):
         self.status_label.setText(message)
 
     def show_warning(self, message: str) -> None:
-        """The standard warning for invalid input or a broken rule."""
-        show_warning(self, WARNING_TITLE, message)
+        """The standard warning for invalid input or a broken rule (never blank)."""
+        show_warning(self, WARNING_TITLE, message if message.strip() else NO_DETAILS_WARNING)
+
+    def check_required(self, form: Form) -> bool:
+        """
+        True when every required (*) field of the form is filled in.
+        Otherwise warn about the first blank one (naming it and saying what to
+        enter), put the cursor in it and return False: nothing is saved and
+        everything typed so far is kept.
+        """
+        key = form.missing_field()
+        if key is None:
+            return True
+        self.show_warning(form.missing_message(key))
+        form.focus_field(key)
+        return False
 
     def run_action(self, action: Callable[..., Any], *args: Any,
                    success_message: str = "", **kwargs: Any) -> Any:

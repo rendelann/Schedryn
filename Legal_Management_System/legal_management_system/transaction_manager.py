@@ -10,10 +10,9 @@ appointment's reference and client name:
     payment_method, payment_date, notes, appointment_reference, client_name
 A blank note is None. receipt_number is the OR (official receipt) number.
 
-Invalid input, an OR number already used, a missing or cancelled appointment,
-an amount above the remaining balance or a missing payment raises ValueError
-with a message for the user. Other database problems (sqlite3.Error) are
-passed on unchanged.
+Invalid input, a missing or cancelled appointment, an amount above the
+remaining balance or a missing payment raises ValueError with a message for
+the user. Other database problems (sqlite3.Error) are passed on unchanged.
 
 Rules (Schedryn.md sections 1.4 and 1.7, plus the approved decisions):
 - The amount is owed against the appointment's own copied fee
@@ -22,7 +21,17 @@ Rules (Schedryn.md sections 1.4 and 1.7, plus the approved decisions):
 - Payment status is calculated, never stored: Unpaid (nothing paid),
   Partially Paid (less than the fee), Paid (equal to the fee).
 - A payment must be above zero and not more than the balance.
-- The OR number is used once across all payments (letter case ignored).
+- The OR number is generated automatically, never typed: OR-0001, OR-0002, ...
+  It is one more than the highest OR-<digits> number already saved (letter
+  case ignored) and is chosen inside the same locked write that saves the
+  payment, so two payments can never receive the same number; the UNIQUE rule
+  on receipt_number guards it in the database as well. OR numbers typed by
+  hand before automatic numbering are kept as they are and never reused.
+- The number shown to the lawyer before saving is the number saved: the
+  screen passes the number it showed as confirmed_or_number, and if another
+  payment took that number in the meantime, nothing is saved and
+  OrNumberChanged (a ValueError) gives the number the payment would get now,
+  so the screen can ask again.
 - Pending, Confirmed and Completed appointments can be paid; Cancelled cannot.
 - The payment date and time come from 'now'; there is no backdating.
 - Payments cannot be edited, deleted, voided or refunded here.
@@ -38,12 +47,29 @@ import appointment_manager
 import database
 import validators
 
-OR_NUMBER_MAX_LENGTH = 30
 NOTES_MAX_LENGTH = 500
 
-# ASCII letters, digits, hyphen and slash only, e.g. OR-0001 or 2026/0001.
-_OR_NUMBER_PATTERN = re.compile(r"[A-Za-z0-9/-]+")
+# Generated OR numbers: the prefix, then the number with at least this many
+# digits (OR-0001 ... OR-9999, then OR-10000 and so on).
+OR_NUMBER_PREFIX = "OR-"
+OR_NUMBER_MIN_DIGITS = 4
+
 _DATE_PATTERN = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+
+class OrNumberChanged(ValueError):
+    """
+    The OR number the lawyer confirmed was taken by another payment saved in
+    the meantime. Nothing was saved. 'confirmed' is the number that was shown;
+    'next_number' is the number this payment would receive now.
+    """
+
+    def __init__(self, confirmed: str, next_number: str) -> None:
+        super().__init__("OR number " + confirmed + " was just used by another payment, "
+                         "so this payment would now receive " + next_number + ". "
+                         "Nothing was saved. Please confirm the payment again.")
+        self.confirmed = confirmed
+        self.next_number = next_number
 
 _SELECT_PAYMENTS = (
     "SELECT t.transaction_id, t.appointment_id, t.amount_centavos, t.receipt_number, "
@@ -161,25 +187,56 @@ def _summary(appointment: dict, total_paid: int, payment_count: int) -> dict:
 # Recording a payment
 # ---------------------------------------------------------------------------
 
-def record_payment(connection: sqlite3.Connection, appointment_id: int,
-                   amount_text: str, payment_method: str, receipt_number: str,
-                   notes: str = "", now: datetime | None = None) -> dict:
+def next_or_number(connection: sqlite3.Connection) -> str:
     """
-    Check and save one payment for an appointment. Returns the saved payment;
+    The OR number the next payment will receive (reading only). The screen
+    shows it before the lawyer confirms; record_payment() works it out again
+    inside its locked write, so the saved number is always unused, and with
+    confirmed_or_number it saves only if the two are the same.
+    """
+    row = connection.execute(
+        "SELECT max(CAST(substr(receipt_number, ?) AS INTEGER)) FROM transactions "
+        "WHERE upper(substr(receipt_number, 1, ?)) = ? "
+        "AND length(receipt_number) > ? "
+        "AND substr(receipt_number, ?) NOT GLOB '*[^0-9]*'",
+        (len(OR_NUMBER_PREFIX) + 1, len(OR_NUMBER_PREFIX), OR_NUMBER_PREFIX.upper(),
+         len(OR_NUMBER_PREFIX), len(OR_NUMBER_PREFIX) + 1)).fetchone()
+    number = (row[0] or 0) + 1
+    receipt_number = _or_number_text(number)
+    # Never hand out a number already saved in another letter case or with
+    # other leading zeros (for example a hand-typed "or-0007").
+    while _or_number_used(connection, receipt_number):
+        number = number + 1
+        receipt_number = _or_number_text(number)
+    return receipt_number
+
+
+def record_payment(connection: sqlite3.Connection, appointment_id: int,
+                   amount_text: str, payment_method: str, notes: str = "",
+                   now: datetime | None = None, *,
+                   confirmed_or_number: str | None = None) -> dict:
+    """
+    Check and save one payment for an appointment and give it the next OR
+    number. Returns the saved payment (its receipt_number is the OR number);
     call get_payment_summary() for the new total, balance and status.
     'now' is the current date and time (for tests); it becomes payment_date.
+
+    confirmed_or_number is the OR number the lawyer was shown (from
+    next_or_number()) when confirming. It does not choose the number: the
+    number is always generated here. If the generated number is a different
+    one (another payment was saved in between), OrNumberChanged is raised and
+    nothing is saved, so the lawyer never sees one number and gets another.
     """
     if now is None:
         now = datetime.now()
 
     # --- check everything that does not need the database -------------------
-    amount_centavos = validators.validate_money_centavos(amount_text, "Amount")
-    receipt_number = _check_or_number(receipt_number)
+    amount_centavos = validators.validate_money_centavos(amount_text, "Payment amount")
     # The approved methods are enforced by the database itself (see
     # database.py); _insert turns a refusal into a ValueError.
     payment_method = payment_method.strip()
     if payment_method == "":
-        raise ValueError("Payment method is required.")
+        raise ValueError("Payment method is required. Please choose how the client paid.")
     notes = _check_notes(notes)
     payment_date = now.strftime("%Y-%m-%d %H:%M:%S")
 
@@ -189,14 +246,6 @@ def record_payment(connection: sqlite3.Connection, appointment_id: int,
     # balance, the OR numbers or the appointment status before this one is saved.
     with database.write_transaction(connection):
         appointment = appointment_manager.get_appointment(connection, appointment_id)
-        used = connection.execute(
-            "SELECT receipt_number FROM transactions "
-            "WHERE receipt_number = ? COLLATE NOCASE LIMIT 1",
-            (receipt_number,)).fetchone()
-        if used is not None:
-            raise ValueError("OR number " + receipt_number + " has already been used"
-                             + ("" if used[0] == receipt_number else " (as " + used[0] + ")")
-                             + ".")
         if appointment["status"] == "Cancelled":
             raise ValueError("Appointment " + appointment["appointment_reference"]
                              + " is cancelled and cannot receive payments.")
@@ -208,6 +257,11 @@ def record_payment(connection: sqlite3.Connection, appointment_id: int,
         if amount_centavos > balance:
             raise ValueError("The amount " + _pesos(amount_centavos) + " is more than the "
                              "remaining balance of " + _pesos(balance) + ".")
+        # Chosen last, inside the lock: no other payment can take this number
+        # before this one is committed.
+        receipt_number = next_or_number(connection)
+        if confirmed_or_number is not None and receipt_number != confirmed_or_number:
+            raise OrNumberChanged(confirmed_or_number, receipt_number)   # rolled back
         cursor = _insert(connection, (appointment_id, amount_centavos, receipt_number,
                                       payment_method, payment_date, notes))
     return get_payment(connection, cursor.lastrowid)
@@ -245,18 +299,16 @@ def _insert(connection: sqlite3.Connection, values: tuple) -> sqlite3.Cursor:
         raise
 
 
-def _check_or_number(receipt_number: str) -> str:
-    """Required, trimmed, at most 30 ASCII letters, digits, hyphens or slashes."""
-    receipt_number = receipt_number.strip()
-    if receipt_number == "":
-        raise ValueError("OR number is required.")
-    if len(receipt_number) > OR_NUMBER_MAX_LENGTH:
-        raise ValueError("OR number must be " + str(OR_NUMBER_MAX_LENGTH)
-                         + " characters or fewer.")
-    if _OR_NUMBER_PATTERN.fullmatch(receipt_number) is None:
-        raise ValueError("OR number may contain only English letters, digits, "
-                         "hyphens (-) and slashes (/), with no spaces.")
-    return receipt_number
+def _or_number_text(number: int) -> str:
+    """7 -> 'OR-0007'."""
+    return OR_NUMBER_PREFIX + str(number).zfill(OR_NUMBER_MIN_DIGITS)
+
+
+def _or_number_used(connection: sqlite3.Connection, receipt_number: str) -> bool:
+    """True if any saved payment has this OR number (letter case ignored)."""
+    return connection.execute(
+        "SELECT 1 FROM transactions WHERE receipt_number = ? COLLATE NOCASE LIMIT 1",
+        (receipt_number,)).fetchone() is not None
 
 
 def _check_notes(notes: str) -> str | None:

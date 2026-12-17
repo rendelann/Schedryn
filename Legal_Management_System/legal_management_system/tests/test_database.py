@@ -22,6 +22,7 @@ NOTARIAL_ACTS = ["Acknowledgment", "Jurat", "Oath / Affirmation",
                  "Signature Witnessing", "Copy Certification", "Other"]
 PAYMENT_METHODS = ["Cash", "Check", "Bank Transfer", "E-Wallet"]
 APPOINTMENT_STATUSES = ["Pending", "Confirmed", "Completed", "Cancelled"]
+NOTARIAL_FEE_BASES = ["Regular", "Retainer"]
 
 # name -> (category, duration in minutes), as approved.
 SERVICE_ASSIGNMENTS = {
@@ -160,7 +161,7 @@ class InitializationTests(DatabaseTestCase):
     def test_schema_version_is_set(self):
         self.assertEqual(database.get_schema_version(self.connection),
                          database.SCHEMA_VERSION)
-        self.assertEqual(database.SCHEMA_VERSION, 1)
+        self.assertEqual(database.SCHEMA_VERSION, 2)
 
     def test_init_twice_is_safe_and_keeps_data(self):
         self.add_client_and_service()
@@ -430,7 +431,8 @@ class BookNumberTests(DatabaseTestCase):
         self.assertEqual(columns["book_no"], "TEXT")
         self.assertEqual(columns["page_no"], "INTEGER")
         self.assertEqual(columns["doc_no"], "INTEGER")
-        self.assertEqual(database.SCHEMA_VERSION, 1)
+        self.assertEqual(columns["fee_basis"], "TEXT")
+        self.assertEqual(database.SCHEMA_VERSION, 2)
 
 
 # ---------------------------------------------------------------------------
@@ -538,6 +540,8 @@ class SharedListTests(DatabaseTestCase):
              lambda value, number: notarial_row(
                  notarial_act=value, doc_no=number,
                  remarks="Certificate of residency")),
+            (database.NOTARIAL_FEE_BASES, "notarial_register", "fee_basis",
+             lambda value, number: notarial_row(fee_basis=value, doc_no=500 + number)),
         ]
 
     def test_lists_hold_exactly_the_approved_values(self):
@@ -547,6 +551,7 @@ class SharedListTests(DatabaseTestCase):
             "PAYMENT_METHODS": PAYMENT_METHODS,
             "NOTARIAL_ACTS": NOTARIAL_ACTS,
             "APPOINTMENT_STATUSES": APPOINTMENT_STATUSES,
+            "NOTARIAL_FEE_BASES": NOTARIAL_FEE_BASES,
         }
         for name, values in expected.items():
             with self.subTest(name):
@@ -745,6 +750,12 @@ class NotarialRegisterTests(DatabaseTestCase):
         super().setUp()
         self.entry_id = insert(self.connection, "notarial_register", notarial_row())
 
+    def test_fee_basis_may_be_missing_only_for_older_entries(self):
+        # NULL is how an entry saved before schema 2 reads; the manager
+        # requires a basis for every new entry.
+        self.assertIsNone(self.connection.execute(
+            "SELECT fee_basis FROM notarial_register").fetchone()[0])
+
     def test_entries_cannot_be_updated(self):
         with self.assertRaises(sqlite3.IntegrityError) as caught:
             self.connection.execute(
@@ -760,6 +771,143 @@ class NotarialRegisterTests(DatabaseTestCase):
             self.connection.execute("DELETE FROM notarial_register")
         self.assertIn("permanent", str(caught.exception))
         self.assertEqual(self.count("notarial_register"), 1)
+
+
+# ---------------------------------------------------------------------------
+# Upgrading a schema 1 database (made before the fee basis was recorded)
+# ---------------------------------------------------------------------------
+
+def schema_1_statements():
+    """The schema exactly as version 1 created it: the same statements
+    without the fee_basis column (added by schema 2)."""
+    column = "        " + database._FEE_BASIS_COLUMN + ",\n"
+    statements = []
+    for statement in database.SCHEMA_STATEMENTS:
+        if "CREATE TABLE IF NOT EXISTS notarial_register" in statement:
+            assert column in statement
+            statement = statement.replace(column, "")
+        statements.append(statement)
+    return statements
+
+
+class UpgradeTests(unittest.TestCase):
+    """A database made by schema 1 (with records in it) is upgraded on start,
+    keeping every record; never data/schedryn.db."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.db_path = os.path.join(temporary.name, "schema_1.db")
+        with database.open_connection(self.db_path) as connection:
+            with database.write_transaction(connection):
+                for statement in schema_1_statements():
+                    connection.execute(statement)
+                connection.execute("PRAGMA user_version = 1")
+                client_id = insert(connection, "clients", client_row())
+                service_id = insert(connection, "services", service_row())
+                appointment_id = insert(connection, "appointments",
+                                        appointment_row(client_id, service_id))
+                insert(connection, "transactions", transaction_row(appointment_id))
+                row = notarial_row()
+                insert(connection, "notarial_register", row)
+        self.old_entry = row
+
+    def open(self):
+        connection = database.connect(self.db_path)
+        self.addCleanup(connection.close)
+        return connection
+
+    def columns(self, connection):
+        return [r["name"] for r in connection.execute("PRAGMA table_info(notarial_register)")]
+
+    def test_the_old_database_has_no_fee_basis(self):
+        with database.open_connection(self.db_path) as connection:
+            self.assertNotIn("fee_basis", self.columns(connection))
+            self.assertEqual(database.get_schema_version(connection), 1)
+
+    def test_upgrade_adds_the_column_and_keeps_every_record(self):
+        database.init_db(self.db_path)
+        connection = self.open()
+        self.assertEqual(database.get_schema_version(connection), database.SCHEMA_VERSION)
+        self.assertIn("fee_basis", self.columns(connection))
+        for table in ("clients", "services", "appointments", "transactions",
+                      "notarial_register"):
+            with self.subTest(table):
+                self.assertEqual(connection.execute(
+                    "SELECT COUNT(*) FROM " + table).fetchone()[0], 1)
+        entry = dict(connection.execute("SELECT * FROM notarial_register").fetchone())
+        self.assertIsNone(entry.pop("fee_basis"))            # not asked for back then
+        entry.pop("entry_id")
+        self.assertEqual(entry, self.old_entry)
+
+    def test_upgraded_column_has_the_same_rule_as_a_new_database(self):
+        database.init_db(self.db_path)
+        connection = self.open()
+        with database.write_transaction(connection):
+            insert(connection, "notarial_register", notarial_row(doc_no=2, fee_basis="Retainer"))
+        with self.assertRaises(sqlite3.IntegrityError) as caught:
+            insert(connection, "notarial_register", notarial_row(doc_no=3, fee_basis="Free"))
+        self.assertTrue(str(caught.exception).startswith("CHECK constraint failed: fee_basis IN"))
+
+    def test_entries_stay_permanent_after_the_upgrade(self):
+        database.init_db(self.db_path)
+        connection = self.open()
+        names = {r["name"] for r in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'trigger'")}
+        self.assertEqual(names, {"stop_notarial_update", "stop_notarial_delete"})
+        with self.assertRaises(sqlite3.IntegrityError):
+            connection.execute("UPDATE notarial_register SET fee_basis = 'Regular'")
+        with self.assertRaises(sqlite3.IntegrityError):
+            connection.execute("DELETE FROM notarial_register")
+
+    def test_upgrading_again_changes_nothing(self):
+        database.init_db(self.db_path)
+        database.init_db(self.db_path)
+        connection = self.open()
+        self.assertEqual(self.columns(connection).count("fee_basis"), 1)
+        self.assertEqual(connection.execute(
+            "SELECT COUNT(*) FROM notarial_register").fetchone()[0], 1)
+
+    def test_upgraded_database_passes_the_integrity_checks(self):
+        database.init_db(self.db_path)
+        connection = self.open()
+        self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+        self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_the_upgrade_step_runs_only_once(self):
+        database.init_db(self.db_path)
+        # Had the step run again, this broken statement would fail the start.
+        with mock.patch.dict(database._UPGRADES,
+                             {2: database._UPGRADES[2] + ("THIS IS NOT SQL",)}):
+            database.init_db(self.db_path)
+        connection = self.open()
+        self.assertEqual(database.get_schema_version(connection), 2)
+
+    def test_a_failed_upgrade_keeps_every_record_and_can_be_retried(self):
+        with mock.patch.dict(database._UPGRADES,
+                             {2: database._UPGRADES[2] + ("THIS IS NOT SQL",)}):
+            with self.assertRaises(sqlite3.Error):
+                database.init_db(self.db_path)
+        with database.open_connection(self.db_path) as connection:
+            self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            entry = dict(connection.execute("SELECT * FROM notarial_register").fetchone())
+            entry.pop("entry_id")
+            self.assertEqual(entry, self.old_entry)
+            self.assertEqual(connection.execute(
+                "SELECT COUNT(*) FROM transactions").fetchone()[0], 1)
+        database.init_db(self.db_path)                      # the next start upgrades it
+        connection = self.open()
+        self.assertEqual(database.get_schema_version(connection), 2)
+        self.assertIn("fee_basis", self.columns(connection))
+
+    def test_a_failed_upgrade_leaves_the_database_as_it_was(self):
+        with mock.patch.dict(database._UPGRADES,
+                             {2: database._UPGRADES[2] + ("THIS IS NOT SQL",)}):
+            with self.assertRaises(sqlite3.Error):
+                database.init_db(self.db_path)
+        with database.open_connection(self.db_path) as connection:
+            self.assertEqual(database.get_schema_version(connection), 1)
+            self.assertNotIn("fee_basis", self.columns(connection))
 
 
 # ---------------------------------------------------------------------------

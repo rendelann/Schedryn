@@ -26,6 +26,10 @@ Rules (Schedryn.md section 1.5 plus the approved decisions):
 - Identity: the principal is personally known, or competent evidence of
   identity is given (it may also be given when personally known).
 - For the act 'Other', the specific act must be written in remarks.
+- Fee basis: Regular (paid for this act) or Retainer (charged to the client's
+  retainer agreement), from database.NOTARIAL_FEE_BASES. The fee amount is
+  required and above zero either way. Entries saved before the basis was
+  recorded (schema 1) have fee_basis None.
 - A linked appointment must exist and must not be Cancelled.
 """
 
@@ -61,7 +65,7 @@ _SELECT_ENTRIES = (
     "SELECT n.entry_id, n.book_no, n.page_no, n.doc_no, n.series_year, "
     "n.entry_date, n.entry_time, n.notarial_act, n.document_title, "
     "n.principal_names, n.principal_addresses, n.personally_known, "
-    "n.competent_evidence, n.witnesses, n.fee_centavos, n.place, "
+    "n.competent_evidence, n.witnesses, n.fee_centavos, n.fee_basis, n.place, "
     "n.appointment_id, n.remarks, a.appointment_reference "
     "FROM notarial_register AS n "
     "LEFT JOIN appointments AS a ON a.appointment_id = n.appointment_id")
@@ -138,12 +142,14 @@ def create_entry(connection: sqlite3.Connection, *, book_no: str, series_year_te
                  entry_time_text: str, notarial_act: str, document_title: str,
                  principal_names: str, principal_addresses: str,
                  personally_known: bool, competent_evidence: str = "",
-                 witnesses: str = "", fee_text: str, place: str,
-                 appointment_id: int | None = None, remarks: str = "",
+                 witnesses: str = "", fee_text: str, fee_basis: str = "Regular",
+                 place: str, appointment_id: int | None = None, remarks: str = "",
                  now: datetime | None = None) -> dict:
     """
     Check every detail and save a permanent register entry. Returns it.
     All arguments after the connection must be given by name.
+    fee_basis is one of database.NOTARIAL_FEE_BASES (the screen always passes
+    the lawyer's choice; "Regular" is only the default for other callers).
     'now' is the current date and time (for tests).
     """
     if now is None:
@@ -183,6 +189,11 @@ def create_entry(connection: sqlite3.Connection, *, book_no: str, series_year_te
 
     witnesses = _check_text(witnesses, "Witnesses", WITNESSES_MAX_LENGTH)
     fee_centavos = validators.validate_money_centavos(fee_text, "Fee")
+    # The approved bases are enforced by the database itself, like the acts.
+    fee_basis = fee_basis.strip()
+    if fee_basis == "":
+        raise ValueError("Fee basis is required. Please choose "
+                         + " or ".join(database.NOTARIAL_FEE_BASES) + ".")
     place = _check_text(place, "Place", PLACE_MAX_LENGTH, required=True)
 
     # --- recheck and save inside one locked write ---------------------------
@@ -203,7 +214,7 @@ def create_entry(connection: sqlite3.Connection, *, book_no: str, series_year_te
             book_no, page_no, doc_no, series_year, entry_date, entry_time,
             notarial_act, document_title, principal_names, principal_addresses,
             1 if personally_known else 0, competent_evidence, witnesses,
-            fee_centavos, place, appointment_id, remarks))
+            fee_centavos, fee_basis, place, appointment_id, remarks))
     return get_entry(connection, cursor.lastrowid)
 
 
@@ -224,11 +235,14 @@ def _insert(connection: sqlite3.Connection, values: tuple) -> sqlite3.Cursor:
             "INSERT INTO notarial_register (book_no, page_no, doc_no, series_year, "
             "entry_date, entry_time, notarial_act, document_title, principal_names, "
             "principal_addresses, personally_known, competent_evidence, witnesses, "
-            "fee_centavos, place, appointment_id, remarks) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", values)
+            "fee_centavos, fee_basis, place, appointment_id, remarks) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", values)
     except sqlite3.IntegrityError as error:
         if str(error).startswith("CHECK constraint failed: notarial_act IN"):
             raise ValueError("Please choose a notarial act from the approved list.") from error
+        if str(error).startswith("CHECK constraint failed: fee_basis IN"):
+            raise ValueError("Please choose a fee basis from the list ("
+                             + " or ".join(database.NOTARIAL_FEE_BASES) + ").") from error
         raise
 
 

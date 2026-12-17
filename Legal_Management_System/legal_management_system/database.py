@@ -31,9 +31,11 @@ BASE_FOLDER = Path(__file__).resolve().parent
 DATA_FOLDER = BASE_FOLDER / "data"
 DEFAULT_DB_PATH = DATA_FOLDER / "schedryn.db"
 
-# Raise this number (and add an upgrade step in init_db) whenever the schema
+# Raise this number (and add an upgrade step to _UPGRADES) whenever the schema
 # changes after release.
-SCHEMA_VERSION = 1
+# 1: the first released schema.
+# 2: notarial_register.fee_basis (Regular or Retainer).
+SCHEMA_VERSION = 2
 
 # Seconds to wait for another connection to release its lock before failing.
 BUSY_TIMEOUT_SECONDS = 5.0
@@ -66,10 +68,24 @@ NOTARIAL_ACTS: tuple[str, ...] = (
 
 APPOINTMENT_STATUSES: tuple[str, ...] = ("Pending", "Confirmed", "Completed", "Cancelled")
 
+# How a notarial fee is charged: Regular (paid for this notarial act) or
+# Retainer (charged to the client's retainer agreement). The fee amount is
+# recorded either way and must still be above zero.
+NOTARIAL_FEE_BASES: tuple[str, ...] = ("Regular", "Retainer")
+
 
 def _sql_in_list(values: tuple[str, ...]) -> str:
     """('Cash', "Bank Transfer") -> "'Cash', 'Bank Transfer'" for a CHECK ... IN (...)."""
     return ", ".join("'" + value.replace("'", "''") + "'" for value in values)
+
+
+# The notarial_register.fee_basis column, written once so that a new database
+# (CREATE TABLE) and an upgraded one (ALTER TABLE, schema 2) get the same rule.
+# NULL is allowed only for entries saved before schema 2, when the basis was
+# not asked for: entries are permanent, so they cannot be filled in later.
+# notarial_register_manager requires a basis for every new entry.
+_FEE_BASIS_COLUMN = (
+    f"fee_basis TEXT CHECK (fee_basis IN ({_sql_in_list(NOTARIAL_FEE_BASES)}))")
 
 
 # ---------------------------------------------------------------------------
@@ -204,6 +220,7 @@ _CREATE_TABLES: tuple[str, ...] = (
         witnesses           TEXT,
         fee_centavos        INTEGER NOT NULL
                             CHECK (typeof(fee_centavos) = 'integer' AND fee_centavos > 0),
+        {_FEE_BASIS_COLUMN},
         place               TEXT NOT NULL CHECK (length(trim(place)) > 0),
         appointment_id      INTEGER
                             REFERENCES appointments (appointment_id) ON DELETE RESTRICT,
@@ -253,6 +270,14 @@ _CREATE_TRIGGERS: tuple[str, ...] = (
 )
 
 SCHEMA_STATEMENTS: tuple[str, ...] = _CREATE_TABLES + _CREATE_INDEXES + _CREATE_TRIGGERS
+
+# Upgrade steps for databases made by an earlier version of Schedryn:
+# _UPGRADES[n] turns a schema n - 1 database into schema n. Steps only ADD to
+# the schema, so every record already saved is kept exactly as it is.
+# (ALTER TABLE does not fire the notarial-register triggers: no entry changes.)
+_UPGRADES: dict[int, tuple[str, ...]] = {
+    2: ("ALTER TABLE notarial_register ADD COLUMN " + _FEE_BASIS_COLUMN,),
+}
 
 # The office's starting list of legal services:
 # (name, category, price in centavos, duration in minutes).
@@ -353,7 +378,10 @@ def get_schema_version(connection: sqlite3.Connection) -> int:
 def init_db(db_path: DbPath | None = None) -> None:
     """
     Prepare the database: create the tables, indexes and triggers if they do
-    not exist yet and record the schema version. Safe to call on every start.
+    not exist yet, or upgrade a database made by an earlier version of
+    Schedryn (keeping all its records), and record the schema version. Safe to
+    call on every start. Creating or upgrading happens in one transaction:
+    if any step fails, the database is left exactly as it was.
 
     Raises sqlite3.DatabaseError if the file was made by a newer version of
     Schedryn, and sqlite3.Error if the database cannot be opened or written.
@@ -367,9 +395,14 @@ def init_db(db_path: DbPath | None = None) -> None:
                     "The database was created by a newer version of Schedryn "
                     "(schema " + str(version) + "; this program supports "
                     + str(SCHEMA_VERSION) + ").")
-            if version < SCHEMA_VERSION:
+            if version == 0:                     # a new database
                 for statement in SCHEMA_STATEMENTS:
                     connection.execute(statement)
+            else:                                # an earlier schema: upgrade step by step
+                for step in range(version + 1, SCHEMA_VERSION + 1):
+                    for statement in _UPGRADES[step]:
+                        connection.execute(statement)
+            if version < SCHEMA_VERSION:
                 # PRAGMA values cannot be bound as parameters; SCHEMA_VERSION
                 # is an int constant defined above.
                 connection.execute("PRAGMA user_version = " + str(int(SCHEMA_VERSION)))

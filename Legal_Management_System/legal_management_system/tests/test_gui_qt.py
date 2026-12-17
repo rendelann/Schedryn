@@ -13,20 +13,22 @@ import os
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"      # before Qt starts: never show windows
 
+import importlib.util
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
 from PyQt6 import sip
-from PyQt6.QtCore import QEvent, QPoint, QPointF, QRect, Qt, QTimer
-from PyQt6.QtGui import QColor, QPainter, QPixmap, QWheelEvent
+from PyQt6.QtCore import QDate, QEvent, QPoint, QPointF, QRect, Qt, QTimer
+from PyQt6.QtGui import QColor, QPainter, QPalette, QPixmap, QWheelEvent
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication, QLineEdit, QPushButton
+from PyQt6.QtWidgets import QApplication, QLabel, QLineEdit, QMessageBox, QPushButton
 
 import appointment_manager
 import client_manager
@@ -41,6 +43,38 @@ NOW = datetime(2026, 12, 2, 8, 0)             # the app's "now": Wednesday, 2 De
 BOOKING_TIME = datetime(2026, 12, 1, 7, 0)    # appointments are booked at this moment
 
 APPLICATION = main.make_application()         # the one QApplication of the test run
+
+# The real dialog functions, kept before the tests replace them with stand-ins.
+REAL_DIALOGS = {name: getattr(gui_qt, name)
+                for name in ("ask_yes_no", "show_info", "show_warning", "show_error")}
+
+# Colours Windows uses in dark mode (dark backgrounds, light text).
+DARK_MODE_COLOURS = {
+    QPalette.ColorRole.Window: "#202020", QPalette.ColorRole.WindowText: "#FFFFFF",
+    QPalette.ColorRole.Base: "#1E1E1E", QPalette.ColorRole.Text: "#FFFFFF",
+    QPalette.ColorRole.Button: "#2D2D2D", QPalette.ColorRole.ButtonText: "#FFFFFF",
+}
+
+
+def dark_mode_palette():
+    palette = QPalette()
+    for role, colour in DARK_MODE_COLOURS.items():
+        palette.setColor(role, QColor(colour))
+    return palette
+
+
+def contrast_ratio(first, second):
+    """WCAG contrast ratio of two '#RRGGBB' colours (1 to 21; 4.5 is the
+    minimum for normal text, 7 the enhanced level)."""
+    def luminance(colour):
+        def channel(value):
+            value = value / 255
+            return value / 12.92 if value <= 0.03928 else ((value + 0.055) / 1.055) ** 2.4
+        colour = QColor(colour)
+        return (0.2126 * channel(colour.red()) + 0.7152 * channel(colour.green())
+                + 0.0722 * channel(colour.blue()))
+    lighter, darker = sorted((luminance(first), luminance(second)), reverse=True)
+    return (lighter + 0.05) / (darker + 0.05)
 
 
 def process_events():
@@ -275,6 +309,31 @@ class MainTests(QtTestCase):
         self.assertIn("could not open its database", message)
         self.assertIn("error_log.txt", message)
         self.assertIn("(while opening the database)", self.error_log_text())
+
+    def test_launcher_starts_main_with_the_project_python(self):
+        root = Path(main.__file__).resolve().parents[2]
+        launcher = root / "run_schedryn.bat"
+        text = launcher.read_text(encoding="ascii")
+        self.assertIn('set "PYTHON=%ROOT%.venv\\Scripts\\python.exe"', text)
+        self.assertIn('set "APP=%ROOT%Legal_Management_System\\legal_management_system'
+                      '\\main.py"', text)
+        self.assertIn('"%PYTHON%" "%APP%"', text)
+        self.assertTrue((root / "Legal_Management_System" / "legal_management_system"
+                         / "main.py").samefile(main.__file__))
+        self.assertTrue((root / "requirements.txt").is_file())
+        self.assertNotIn("unittest", text)                # starts the program only
+        self.assertIn(b"\r\n", launcher.read_bytes())     # Windows line endings
+
+    def test_missing_pyqt6_explains_how_to_install_it(self):
+        spec = importlib.util.spec_from_file_location("main_without_pyqt6", main.__file__)
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {"PyQt6": None, "PyQt6.QtWidgets": None}):
+            with self.assertRaises(SystemExit) as caught:
+                spec.loader.exec_module(module)
+        message = str(caught.exception.code)
+        self.assertIn("Schedryn needs PyQt6", message)
+        self.assertIn("pip install -r requirements.txt", message)
+        self.assertIn("run_schedryn.bat", message)
 
     def test_a_message_that_cannot_be_shown_is_printed(self):
         self.error.side_effect = RuntimeError("no dialogs")
@@ -626,6 +685,163 @@ class BrandingTests(AppTestCase):
         self.assertGreater(full.sizeHint().width(), self.app.logo.sizeHint().width())
 
 
+class DialogTests(AppTestCase):
+    """Every message and question must be readable with Windows in light or
+    dark mode (the reported problem: invisible text in dark mode)."""
+
+    KINDS = (("information", QMessageBox.Icon.Information),
+             ("warning", QMessageBox.Icon.Warning),
+             ("error", QMessageBox.Icon.Critical),
+             ("question", QMessageBox.Icon.Question))
+    MESSAGE = "Client is required. Please select a client before booking the appointment."
+
+    def use_palette(self, palette):
+        previous = QPalette(APPLICATION.palette())
+        APPLICATION.setPalette(palette)
+        self.addCleanup(APPLICATION.setPalette, previous)
+
+    def box(self, parent, kind, icon, message=MESSAGE):
+        buttons = (QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+                   if kind == "question" else QMessageBox.StandardButton.Ok)
+        box = gui_qt.make_message_box(parent, icon, "Title", message, buttons)
+        self.addCleanup(box.deleteLater)
+        self.addCleanup(box.hide)
+        box.show()
+        process_events()
+        return box
+
+    def drawn_colours(self, box, widget):
+        """How often each colour is drawn where the widget is, in the dialog."""
+        image = box.grab().toImage()
+        corner = widget.mapTo(box, QPoint(0, 0))
+        return Counter(image.pixelColor(corner.x() + x, corner.y() + y).name().upper()
+                       for x in range(widget.width()) for y in range(widget.height()))
+
+    def assert_readable(self, box):
+        message = box.findChild(QLabel, "qt_msgbox_label")
+        self.assertEqual(message.text(), self.MESSAGE)
+        colours = self.drawn_colours(box, message)
+        self.assertEqual(colours.most_common(1)[0][0], gui_qt.WHITE)     # the background
+        self.assertIn(gui_qt.TEXT_DARK, colours)                         # the text
+        buttons = box.findChildren(QPushButton)
+        self.assertTrue(buttons)
+        for button in buttons:
+            colours = self.drawn_colours(box, button)
+            self.assertEqual(colours.most_common(1)[0][0], gui_qt.WHITE, button.text())
+            self.assertTrue({gui_qt.TEXT_DARK, gui_qt.ACCENT} & set(colours), button.text())
+        for ink in (gui_qt.TEXT_DARK, gui_qt.ACCENT):
+            self.assertGreaterEqual(contrast_ratio(ink, gui_qt.WHITE), 7)
+
+    def test_the_dark_mode_used_here_reproduces_the_reported_problem(self):
+        # Control: a plain message box under the window's style sheet in dark
+        # mode draws the window's dark text on a dark background.
+        self.use_palette(dark_mode_palette())
+        box = QMessageBox(QMessageBox.Icon.Warning, "Title", self.MESSAGE,
+                          QMessageBox.StandardButton.Ok, self.app)
+        self.addCleanup(box.deleteLater)
+        self.addCleanup(box.hide)
+        box.show()
+        process_events()
+        colours = self.drawn_colours(box, box.findChild(QLabel, "qt_msgbox_label"))
+        background = colours.most_common(1)[0][0]
+        self.assertLess(contrast_ratio(gui_qt.TEXT_DARK, background), 1.5)   # unreadable
+
+    def test_every_kind_of_dialog_is_readable_in_dark_mode(self):
+        self.use_palette(dark_mode_palette())
+        for parent in (self.app, None):                  # None: before the window exists
+            for kind, icon in self.KINDS:
+                with self.subTest(parent=type(parent).__name__, kind=kind):
+                    self.assert_readable(self.box(parent, kind, icon))
+
+    def test_every_kind_of_dialog_is_readable_in_light_mode(self):
+        self.use_palette(gui_qt.light_palette())
+        for parent in (self.app, None):
+            for kind, icon in self.KINDS:
+                with self.subTest(parent=type(parent).__name__, kind=kind):
+                    self.assert_readable(self.box(parent, kind, icon))
+
+    def test_the_four_dialog_functions_use_the_readable_box(self):
+        shown = []
+
+        def answer(box):
+            shown.append(box)
+            return QMessageBox.StandardButton.Yes
+
+        with mock.patch.object(QMessageBox, "exec", answer):
+            REAL_DIALOGS["show_info"](self.app, "Appointment booked", "Booked.")
+            REAL_DIALOGS["show_warning"](self.app, gui_qt.WARNING_TITLE, "Fee is required.")
+            REAL_DIALOGS["show_error"](None, gui_qt.DATABASE_ERROR_TITLE, "Disk full.")
+            self.assertTrue(REAL_DIALOGS["ask_yes_no"](self.app, "Record payment", "Record?"))
+        self.assertEqual([(box.icon(), box.windowTitle(), box.text()) for box in shown],
+                         [(QMessageBox.Icon.Information, "Appointment booked", "Booked."),
+                          (QMessageBox.Icon.Warning, gui_qt.WARNING_TITLE, "Fee is required."),
+                          (QMessageBox.Icon.Critical, gui_qt.DATABASE_ERROR_TITLE,
+                           "Disk full."),
+                          (QMessageBox.Icon.Question, "Record payment", "Record?")])
+        style = gui_qt.dialog_style_sheet(gui_qt.font_family())
+        for box in shown:
+            self.assertEqual(box.styleSheet(), style)
+            self.assertEqual(box.textFormat(), Qt.TextFormat.PlainText)
+        self.assertEqual(shown[3].defaultButton(),
+                         shown[3].button(QMessageBox.StandardButton.No))
+
+    def test_a_question_answered_no_returns_false(self):
+        with mock.patch.object(QMessageBox, "exec",
+                               lambda box: QMessageBox.StandardButton.No):
+            self.assertFalse(REAL_DIALOGS["ask_yes_no"](self.app, "Exit Schedryn", "Exit?",
+                                                        warning=True))
+
+    def test_text_is_shown_exactly_as_written(self):
+        box = gui_qt.make_message_box(self.app, QMessageBox.Icon.Information, "Saved",
+                                      "Client <b>Reyes</b> & Sons")
+        self.addCleanup(box.deleteLater)
+        self.assertEqual(box.text(), "Client <b>Reyes</b> & Sons")
+        self.assertEqual(box.textFormat(), Qt.TextFormat.PlainText)
+
+    def test_a_dialog_is_never_blank(self):
+        box = gui_qt.make_message_box(None, QMessageBox.Icon.Warning, "Title", "   ")
+        self.addCleanup(box.deleteLater)
+        self.assertEqual(box.text(), gui_qt.NO_DETAILS_MESSAGE)
+        self.app.show_warning("")
+        self.assertEqual(self.warned(), gui_qt.NO_DETAILS_WARNING)
+        self.warning.reset_mock()
+        self.app.run_action(lambda: (_ for _ in ()).throw(ValueError("")))
+        self.assertEqual(self.warned(), gui_qt.NO_DETAILS_WARNING)
+
+    def test_the_program_uses_the_light_theme(self):
+        application = mock.Mock()
+        gui_qt.apply_light_theme(application)
+        if hasattr(QApplication.styleHints(), "setColorScheme"):
+            application.styleHints().setColorScheme.assert_called_once_with(
+                Qt.ColorScheme.Light)
+        palette = application.setPalette.call_args.args[0]
+        roles = QPalette.ColorRole
+        self.assertEqual(palette.color(roles.Window).name().upper(), gui_qt.WHITE)
+        self.assertEqual(palette.color(roles.WindowText).name().upper(), gui_qt.TEXT_DARK)
+        self.assertEqual(palette.color(roles.Text).name().upper(), gui_qt.TEXT_DARK)
+        self.assertEqual(palette.color(roles.Base).name().upper(), gui_qt.WHITE)
+        # main.make_application() applies it to the real application.
+        self.use_palette(dark_mode_palette())
+        main.make_application()
+        self.assertEqual(APPLICATION.palette().color(roles.Window).name().upper(), gui_qt.WHITE)
+        self.assertEqual(APPLICATION.palette().color(roles.WindowText).name().upper(),
+                         gui_qt.TEXT_DARK)
+
+    def test_the_calendar_is_readable_in_dark_mode(self):
+        self.use_palette(dark_mode_palette())
+        field = self.app.pages["appointments"].appointments.form.fields["date"]
+        calendar = field.calendarWidget()
+        calendar.resize(330, 220)
+        colours = Counter()
+        image = calendar.grab().toImage()
+        for x in range(image.width()):
+            for y in range(image.height()):
+                colours[image.pixelColor(x, y).name().upper()] += 1
+        self.assertEqual(colours.most_common(1)[0][0], gui_qt.WHITE)     # the days' background
+        self.assertIn(gui_qt.TEXT_DARK, colours)                         # the day numbers
+        self.assertIn(gui_qt.NAVY, colours)                              # month and year bar
+
+
 class MatchingChoicesTests(unittest.TestCase):
 
     def test_blank_search_lists_everything(self):
@@ -710,6 +926,29 @@ class ClientsTabTests(ManagementTabTestCase):
                   "contact": "0917 765 4321", "email": "", "address": ""}
         values.update(changes)
         return values
+
+    def test_blank_required_fields_are_named_and_nothing_is_saved(self):
+        cases = {"name": "Name is required. Please fill in the Name field.",
+                 "client_type": "Client type is required. Please choose one from the "
+                                "Client type list.",
+                 "contact": "Contact is required. Please enter a mobile or landline number "
+                            "(for example 0917 123 4567 or (02) 8123 4567)."}
+        for key, message in cases.items():
+            with self.subTest(key):
+                self.warning.reset_mock()
+                self.fill(self.tab, **self.new_client(**{key: "  " if key != "client_type"
+                                                          else ""}))
+                self.tab.add_button.click()
+                self.assertEqual(self.warned(), message)
+        self.assertEqual(self.client_count(), 2)
+        # The same check when saving changes to a client.
+        self.click_row(self.tab.table, self.ana)
+        self.tab.form.set_value("contact", "")
+        self.warning.reset_mock()
+        self.tab.save_button.click()
+        self.warned("Contact is required.")
+        self.assertEqual(client_manager.get_client(self.connection, self.ana)["contact"],
+                         "09171234567")
 
     def test_list_loads_from_the_database(self):
         self.assertEqual(self.names(), ["Ana Cruz", "Ben Reyes"])
@@ -955,6 +1194,22 @@ class ServicesTabTests(ManagementTabTestCase):
         self.tab.activate_button.click()
         self.assertEqual(self.tab.table.cell(self.consultation, "status"), "Active")
 
+    def test_blank_required_fields_are_named(self):
+        values = {"name": "Free Advice", "category": "Consultation", "fee": "1500",
+                  "duration": "60"}
+        cases = {"name": "Name is required.", "category": "Category is required.",
+                 "fee": "Fee is required. Please enter the fee in pesos",
+                 "duration": "Duration is required. Please enter the duration in whole "
+                             "minutes"}
+        for key, text in cases.items():
+            with self.subTest(key):
+                self.warning.reset_mock()
+                self.fill(self.tab, **{**values, key: ""})
+                self.tab.add_button.click()
+                self.warned(text)
+                self.assertEqual(self.tab.form.get(), {**values, key: ""})   # kept
+        self.assertEqual(self.service_count(), len(database.DEFAULT_SERVICES))
+
     def test_invalid_new_service_shows_a_warning_and_saves_nothing(self):
         values = {"name": "Free Advice", "category": "Consultation", "fee": "-5",
                   "duration": "60"}
@@ -1115,16 +1370,59 @@ class AppointmentsTabTests(ManagementTabTestCase):
 
     def test_client_and_service_must_be_chosen(self):
         self.book_with_form(client="")
-        self.warned("Please choose a client.")
+        self.assertEqual(self.warned(), "Client is required. Please select a client before "
+                         "booking the appointment. (New clients are added in the Clients tab.)")
         self.warning.reset_mock()
         self.book_with_form(service="")
-        self.warned("Please choose a legal service.")
+        self.assertEqual(self.warned(),
+                         "Legal service is required. Please select a legal service.")
         self.assertEqual(self.appointment_count(), 0)
+        self.ask.assert_not_called()                      # stopped before the conflict check
+
+    def test_each_blank_required_field_is_named_and_focused(self):
+        self.app.show()                                   # so the focus can be checked
+        process_events()
+        cases = {
+            "client": ("Client is required.", self.tab.form.fields["client"]),
+            "service": ("Legal service is required.", self.tab.form.fields["service"]),
+            "legal_matter": ("Legal matter is required. Please select a legal matter from "
+                             "the list, or choose Others and type it in.",
+                             self.tab.form.fields["legal_matter"].choice),
+            "start_time": ("Start time is required. Please enter a valid start time in "
+                           "24-hour HH:MM format", self.tab.form.fields["start_time"]),
+        }
+        for key, (text, widget) in cases.items():
+            with self.subTest(key):
+                self.warning.reset_mock()
+                self.book_with_form(**{key: ""})
+                self.warned(text)
+                process_events()
+                self.assertIs(QApplication.focusWidget(), widget)
+                self.assertEqual(self.tab.form.get(), self.booking(**{key: ""}))  # kept
+        self.assertEqual(self.appointment_count(), 0)
+        self.info.assert_not_called()
+
+    def test_book_appointment_is_the_one_booking_button(self):
+        texts = [button.text() for button in self.tab.findChildren(QPushButton)]
+        self.assertIn("Book Appointment", texts)
+        self.assertEqual(texts.count("Book Appointment"), 1)
+        self.assertNotIn("Create Appointment", texts)
+        self.assertEqual(self.tab.book_button.property("kind"), "primary")
+
+    def test_booking_confirmation_says_what_was_booked(self):
+        self.book_with_form(legal_matter="Preparation of Affidavit")
+        parent, title, message = self.info.call_args.args
+        self.assertEqual(title, "Appointment booked")
+        for line in ("Appointment APT-20261202-0001 has been booked successfully.",
+                     "Client: Ana Cruz", "Legal service: Legal Consultation",
+                     "Legal matter: Preparation of Affidavit", "Date: 2026-12-03",
+                     "Time: 09:00 – 10:00", "Fee: ₱1,500.00", "Status: Pending"):
+            self.assertIn(line, message)
+        self.assertEqual(self.tab.table.row_ids(), [self.tab.selected_id])   # listed
 
     def test_invalid_booking_shows_the_managers_message_and_saves_nothing(self):
         cases = {"outside office hours": {"start_time": "16:30"},
-                 "bad date": {"date": "2026-02-30"},
-                 "in the past": {"date": "2026-11-30"},
+                 "not a time": {"start_time": "9.30am"},
                  "no legal matter": {"legal_matter": "  "}}
         for label, changes in cases.items():
             with self.subTest(label):
@@ -1133,6 +1431,142 @@ class AppointmentsTabTests(ManagementTabTestCase):
                 self.warned()
                 self.assertEqual(self.tab.form.get(), self.booking(**changes))
         self.assertEqual(self.appointment_count(), 0)
+
+    # --- legal matter: a drop-down list with Others ----------------------------
+
+    def test_legal_matter_choices_end_with_others(self):
+        field = self.tab.form.fields["legal_matter"]
+        self.assertEqual(field.choice.values(),
+                         list(appointment_manager.LEGAL_MATTER_CHOICES) + ["Others"])
+        self.assertEqual(field.text(), "")                # nothing chosen yet
+        self.assertTrue(field.other_entry.isHidden())
+
+    def test_others_shows_a_box_for_the_matter(self):
+        field = self.tab.form.fields["legal_matter"]
+        field.choice.set_text("Others")
+        self.assertFalse(field.other_entry.isHidden())
+        self.assertEqual(field.text(), "")
+        field.other_entry.setText("Right of way dispute")
+        self.assertEqual(self.tab.form.value("legal_matter"), "Right of way dispute")
+        field.choice.set_text("Preparation of Affidavit")   # a listed one again
+        self.assertTrue(field.other_entry.isHidden())
+        self.assertEqual(self.tab.form.value("legal_matter"), "Preparation of Affidavit")
+
+    def test_others_needs_the_matter_typed(self):
+        self.app.show()
+        process_events()
+        field = self.tab.form.fields["legal_matter"]
+        self.fill(self.tab, **self.booking(legal_matter=""))
+        field.choice.set_text("Others")
+        self.tab.book_button.click()
+        self.assertEqual(self.warned(), "You chose Others for the legal matter. Please type "
+                                        "the legal matter in the box under the list.")
+        process_events()
+        self.assertIs(QApplication.focusWidget(), field.other_entry)
+        self.assertEqual(self.appointment_count(), 0)
+
+    def test_a_listed_or_typed_matter_is_saved_as_shown(self):
+        self.book_with_form(legal_matter="Preparation of Affidavit")
+        self.book_with_form(legal_matter="Right of way dispute", start_time="11:00")
+        matters = [a["legal_matter"] for a in
+                   appointment_manager.list_appointments(self.connection)]
+        self.assertEqual(matters, ["Preparation of Affidavit", "Right of way dispute"])
+
+    def test_a_typed_matter_is_checked_by_the_manager(self):
+        self.book_with_form(legal_matter="x" * 501)
+        self.warned("Legal matter must be 500 characters or fewer.")
+        self.assertEqual(self.appointment_count(), 0)
+
+    def test_a_matter_that_is_not_listed_is_kept_under_others(self):
+        field = self.tab.form.fields["legal_matter"]
+        self.tab.form.set_value("legal_matter", "Land title concern")
+        self.assertEqual(field.choice.currentText(), "Others")
+        self.assertEqual(field.other_entry.text(), "Land title concern")
+        self.tab.clear_form()
+        self.assertEqual(field.text(), "")
+        self.assertTrue(field.other_entry.isHidden())
+
+    # --- date: chosen from a calendar ------------------------------------------
+
+    def test_date_is_chosen_from_a_calendar(self):
+        field = self.tab.form.fields["date"]
+        self.assertIsInstance(field, gui_qt.DateField)
+        self.assertTrue(field.calendarPopup())
+        self.assertEqual(field.displayFormat(), "yyyy-MM-dd")
+        self.assertEqual(field.text(), "2026-12-02")           # today until another is chosen
+        calendar = field.calendarWidget()
+        calendar.setSelectedDate(QDate(2026, 12, 9))
+        calendar.clicked.emit(QDate(2026, 12, 9))              # the user clicks 9 December
+        self.assertEqual(self.tab.form.value("date"), "2026-12-09")
+        self.book_with_form(date=self.tab.form.value("date"))
+        self.assertEqual(appointment_manager.list_appointments(self.connection)[0]
+                         ["appointment_date"], "2026-12-09")
+
+    def test_calendar_shows_year_month_and_day_choices(self):
+        calendar = self.tab.form.fields["date"].calendarWidget()
+        self.assertTrue(calendar.isNavigationBarVisible())     # month and year pickers
+        calendar.setCurrentPage(2027, 3)
+        self.assertEqual((calendar.yearShown(), calendar.monthShown()), (2027, 3))
+
+    def test_past_and_impossible_dates_cannot_be_chosen(self):
+        field = self.tab.form.fields["date"]
+        self.assertEqual(field.minimumDate(), QDate(2026, 12, 2))
+        field.setText("2026-11-30")                    # before today: moves up to today
+        self.assertEqual(field.text(), "2026-12-02")
+        field.setText("2026-12-05")
+        field.setText("2026-02-30")                    # no such date: nothing changes
+        self.assertEqual(field.text(), "2026-12-05")
+        field.setText("")                              # cleared: back to today
+        self.assertEqual(field.text(), "2026-12-02")
+
+    def test_days_before_today_are_greyed_out_in_the_calendar(self):
+        calendar = self.tab.form.fields["date"].calendarWidget()
+
+        def drawn(day):
+            pixmap = QPixmap(40, 30)
+            pixmap.fill(QColor(gui_qt.WHITE))
+            painter = QPainter(pixmap)
+            calendar.paintCell(painter, QRect(0, 0, 40, 30), day)
+            painter.end()
+            image = pixmap.toImage()
+            return {image.pixelColor(x, y).name().upper() for x in range(40) for y in range(30)}
+
+        self.assertIn(gui_qt.TEXT_DISABLED, drawn(QDate(2026, 12, 1)))     # yesterday
+        self.assertNotIn(gui_qt.TEXT_DISABLED, drawn(QDate(2026, 12, 3)))  # can be chosen
+
+    def test_earliest_date_follows_the_clock(self):
+        self.now = datetime(2026, 12, 10, 8, 0)
+        self.tab.refresh()
+        self.assertEqual(self.tab.form.fields["date"].minimumDate(), QDate(2026, 12, 10))
+        self.assertEqual(self.tab.new_date_entry.minimumDate(), QDate(2026, 12, 10))
+
+    def test_the_date_still_follows_the_booking_rules(self):
+        # Today is allowed, but not a start time that has already passed.
+        self.now = datetime(2026, 12, 2, 13, 0)
+        self.book_with_form(date="2026-12-02", start_time="09:00")
+        self.warned("has already passed today")
+        self.assertEqual(self.appointment_count(), 0)
+
+    def test_mouse_wheel_does_not_change_the_date(self):
+        field = self.tab.form.fields["date"]
+        field.setText("2026-12-05")
+        field.setFocus()
+        event = QWheelEvent(QPointF(5, 5), QPointF(5, 5), QPoint(0, 120), QPoint(0, 120),
+                            Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+                            Qt.ScrollPhase.NoScrollPhase, False)
+        QApplication.sendEvent(field, event)
+        self.assertEqual(field.text(), "2026-12-05")
+        self.assertFalse(event.isAccepted())
+
+    def test_date_field_shows_a_calendar_icon(self):
+        field = self.tab.form.fields["date"]
+        field.resize(180, 30)
+        image = field.grab().toImage()
+        button = range(field.width() - gui_qt.DateField.BUTTON_WIDTH, field.width())
+        colours = {image.pixelColor(x, y).name().upper()
+                   for x in button for y in range(field.height())}
+        self.assertIn(gui_qt.NAVY, colours)
+        self.assertIn(gui_qt.GOLD, colours)
 
     def test_time_slot_already_taken(self):
         self.book_existing(self.ben, "2026-12-03", "08:30")
@@ -1157,7 +1591,7 @@ class AppointmentsTabTests(ManagementTabTestCase):
 
     def test_table_lists_appointments_with_fee_and_payment(self):
         first = self.book_existing(self.ana, "2026-12-03", "09:00")
-        transaction_manager.record_payment(self.connection, first, "500", "Cash", "OR-1",
+        transaction_manager.record_payment(self.connection, first, "500", "Cash",
                                            now=NOW)
         self.tab.refresh()
         self.assertEqual(self.tab.table.values(first),
@@ -1176,7 +1610,7 @@ class AppointmentsTabTests(ManagementTabTestCase):
 
     def test_selecting_a_row_shows_its_details_and_payment_summary(self):
         first = self.book_existing(self.ana, "2026-12-03", "09:00", adverse_party="Pedro")
-        transaction_manager.record_payment(self.connection, first, "500", "Cash", "OR-1",
+        transaction_manager.record_payment(self.connection, first, "500", "Cash",
                                            now=NOW)
         self.tab.refresh()
         self.click_row(self.tab.table, first)
@@ -1258,7 +1692,7 @@ class AppointmentsTabTests(ManagementTabTestCase):
 
     def test_confirming_a_fully_paid_appointment_does_not_offer_a_payment(self):
         first = self.book_existing(self.ana, "2026-12-03", "09:00")
-        transaction_manager.record_payment(self.connection, first, "1500", "Cash", "OR-1",
+        transaction_manager.record_payment(self.connection, first, "1500", "Cash",
                                            now=NOW)
         self.tab.refresh()
         self.click_row(self.tab.table, first)
@@ -1303,7 +1737,7 @@ class AppointmentsTabTests(ManagementTabTestCase):
 
     def test_paid_appointment_cannot_be_cancelled(self):
         first = self.book_existing(self.ana, "2026-12-03", "09:00")
-        transaction_manager.record_payment(self.connection, first, "100", "Cash", "OR-1",
+        transaction_manager.record_payment(self.connection, first, "100", "Cash",
                                            now=NOW)
         self.tab.refresh()
         self.click_row(self.tab.table, first)
@@ -1340,6 +1774,7 @@ class AppointmentsTabTests(ManagementTabTestCase):
     def test_reschedule(self):
         first = self.book_existing(self.ana, "2026-12-03", "09:00")
         self.click_row(self.tab.table, first)
+        self.assertIsInstance(self.tab.new_date_entry, gui_qt.DateField)
         self.tab.new_date_entry.setText("2026-12-05")
         self.tab.new_time_entry.setText("14:00")
         self.tab.reschedule_button.click()
@@ -1347,6 +1782,24 @@ class AppointmentsTabTests(ManagementTabTestCase):
         self.assertEqual((moved["appointment_date"], moved["start_time"], moved["end_time"]),
                          ("2026-12-05", "14:00", "15:00"))
         self.assertIn("moved to 2026-12-05, 14:00 – 15:00", self.app.status_label.text())
+
+    def test_reschedule_date_is_chosen_from_a_calendar(self):
+        first = self.book_existing(self.ana, "2026-12-03", "09:00")
+        self.click_row(self.tab.table, first)
+        field = self.tab.new_date_entry
+        self.assertTrue(field.calendarPopup())
+        self.assertEqual(field.displayFormat(), "yyyy-MM-dd")
+        self.assertEqual(field.minimumDate(), QDate(2026, 12, 2))  # today: no past days
+        field.setText("2026-11-30")                                # before today
+        self.assertEqual(field.text(), "2026-12-02")
+        calendar = field.calendarWidget()
+        calendar.setSelectedDate(QDate(2026, 12, 10))
+        calendar.clicked.emit(QDate(2026, 12, 10))                 # the user clicks 10 December
+        self.tab.new_time_entry.setText("10:00")
+        self.tab.reschedule_button.click()
+        moved = appointment_manager.get_appointment(self.connection, first)
+        self.assertEqual((moved["appointment_date"], moved["start_time"]),
+                         ("2026-12-10", "10:00"))
 
     def test_invalid_reschedule_changes_nothing(self):
         first = self.book_existing(self.ana, "2026-12-03", "09:00")
@@ -1389,10 +1842,8 @@ class AppointmentsTabTests(ManagementTabTestCase):
         unpaid = self.book_existing(self.ana, "2026-12-03", "09:00")
         partly = self.book_existing(self.ana, "2026-12-03", "10:00")
         paid = self.book_existing(self.ben, "2026-12-03", "13:00")
-        transaction_manager.record_payment(self.connection, partly, "200", "Cash",
-                                           "OR-0001", now=NOW)
-        transaction_manager.record_payment(self.connection, paid, "1500", "Cash",
-                                           "OR-0002", now=NOW)
+        transaction_manager.record_payment(self.connection, partly, "200", "Cash", now=NOW)
+        transaction_manager.record_payment(self.connection, paid, "1500", "Cash", now=NOW)
         self.tab.refresh()
         self.assertEqual([self.tab.table.cell(i, "payment") for i in (unpaid, partly, paid)],
                          ["Unpaid", "Partially Paid", "Paid"])
@@ -1427,7 +1878,7 @@ class NotarialRegisterTabTests(ManagementTabTestCase):
                   "notarial_act": "Acknowledgment", "document_title": "Deed of Sale",
                   "principal_names": "Ana Cruz", "principal_addresses": "12 Mabini St., Manila",
                   "competent_evidence": "Passport P1234567", "witnesses": "",
-                  "fee": "500", "place": "Makati City",
+                  "fee_basis": "Regular", "fee": "500", "place": "Makati City",
                   "appointment": gui_qt.NotarialRegisterTab.NO_LINK, "remarks": ""}
         values.update(changes)
         return values
@@ -1502,7 +1953,8 @@ class NotarialRegisterTabTests(ManagementTabTestCase):
         # Ready for the next entry: Book No. and Series kept, the rest cleared.
         self.assertEqual(self.tab.form.get(),
                          {**{key: "" for key in self.entry()}, "book_no": "XII",
-                          "series": "2026", "notarial_act": "", "appointment": "None"})
+                          "series": "2026", "notarial_act": "", "fee_basis": "",
+                          "appointment": "None"})
         self.assertEqual(self.tab.selected_id, entries[0]["entry_id"])
         self.assertIn("Permanent entry: it cannot be edited or deleted.",
                       self.tab.details_text())
@@ -1515,6 +1967,55 @@ class NotarialRegisterTabTests(ManagementTabTestCase):
         self.assertEqual(self.app.status_label.text(),
                          "Register entry not saved. Nothing was saved.")
 
+    def test_fee_basis_offers_regular_and_retainer(self):
+        field = self.tab.form.fields["fee_basis"]
+        self.assertEqual(field.values(), list(database.NOTARIAL_FEE_BASES))
+        self.assertIn("Retainer", field.values())
+        self.assertEqual(self.tab.form.labels["fee_basis"].text(), "Fee basis *")
+        self.assertEqual(self.tab.form.hints["fee_basis"].text(), self.tab.NO_FEE_BASIS_HINT)
+        field.set_text("Retainer")
+        self.assertEqual(self.tab.form.hints["fee_basis"].text(),
+                         "Charged to the client's retainer agreement")
+        self.assertEqual(self.tab.form.labels["fee"].text(), "Notarial fee (₱) *")
+
+    def test_retainer_entry_is_saved_and_shown(self):
+        self.save(fee_basis="Retainer", fee="250")
+        self.assertIn("Notarial fee: ₱250 (Retainer)", self.ask.call_args.args[2])
+        entry = notarial_register_manager.list_entries(self.connection)[0]
+        self.assertEqual((entry["fee_basis"], entry["fee_centavos"]), ("Retainer", 25000))
+        self.assertIn("Fee: ₱250.00 (Retainer)", self.info.call_args.args[2])
+        self.assertIn("Fee basis\tRetainer", self.tab.details_text())
+
+    def test_fee_basis_must_be_chosen_before_asking(self):
+        self.save(fee_basis="")
+        self.assertEqual(self.warned(),
+                         "Fee basis is required. Please choose Regular or Retainer.")
+        self.ask.assert_not_called()
+        self.assertEqual(self.entry_count(), 0)
+        self.assertEqual(self.tab.form.get(), self.entry(fee_basis=""))
+
+    def test_blank_required_fields_are_named_before_the_permanent_warning(self):
+        cases = {"book_no": "Book No. is required.", "doc_no": "Doc. No. is required.",
+                 "entry_time": "Entry time is required.",
+                 "document_title": "Document title is required.",
+                 "fee": "Notarial fee is required.", "place": "Place is required."}
+        for key, text in cases.items():
+            with self.subTest(key):
+                self.warning.reset_mock()
+                self.ask.reset_mock()
+                self.save(**{key: ""})
+                self.warned(text)
+                self.ask.assert_not_called()
+        self.assertEqual(self.entry_count(), 0)
+
+    def test_older_entry_without_a_fee_basis_says_so(self):
+        entry = self.add_existing()
+        with mock.patch.object(notarial_register_manager, "get_entry",
+                               return_value={**entry, "fee_basis": None}):
+            self.tab.refresh()
+            self.click_row(self.tab.table, entry["entry_id"])
+        self.assertIn("Fee basis\t" + self.tab.NOT_RECORDED, self.tab.details_text())
+
     def test_other_act_requires_remarks(self):
         self.assertEqual(self.tab.form.labels["remarks"].text(), "Remarks")
         self.tab.form.set_value("notarial_act", "Other")
@@ -1522,7 +2023,8 @@ class NotarialRegisterTabTests(ManagementTabTestCase):
         self.assertEqual(self.tab.form.hints["remarks"].text(),
                          "Required for 'Other': name the act")
         self.save(notarial_act="Other", remarks="")
-        self.warned()
+        self.warned("Remarks are required for the act 'Other'.")
+        self.ask.assert_not_called()
         self.assertEqual(self.entry_count(), 0)
 
     def test_identity_personally_known_or_evidence(self):
@@ -1534,7 +2036,8 @@ class NotarialRegisterTabTests(ManagementTabTestCase):
         self.assertEqual(self.tab.form.hints["competent_evidence"].text(),
                          "Optional when personally known")
         self.save(competent_evidence="")                  # not known and no evidence
-        self.warned()
+        self.warned("Evidence of identity is required when the principal is not "
+                    "personally known.")
         self.warning.reset_mock()
         self.save(competent_evidence="", known=True)
         self.warning.assert_not_called()
@@ -1733,9 +2236,10 @@ class TransactionPageTests(AppTestCase):
             self.connection, client_id, self.services[service], "Land title concern", "",
             day, start, False, BOOKING_TIME)["appointment_id"]
 
-    def pay_directly(self, appointment_id, amount, receipt):
+    def pay_directly(self, appointment_id, amount):
+        """A payment saved outside this page; it gets the next OR number."""
         return transaction_manager.record_payment(self.connection, appointment_id, amount,
-                                                  "Cash", receipt, now=NOW)
+                                                  "Cash", now=NOW)
 
     def choose(self, text):
         """Pick an appointment in the drop-down list, as the user does."""
@@ -1747,7 +2251,7 @@ class TransactionPageTests(AppTestCase):
         return {key: self.page.summary_form.values[key].text() for key, _ in self.page.SUMMARY}
 
     def payment(self, **changes):
-        values = {"amount": "500", "method": "Cash", "receipt": "OR-0001", "notes": ""}
+        values = {"amount": "500", "method": "Cash", "notes": ""}
         values.update(changes)
         return values
 
@@ -1770,10 +2274,11 @@ class TransactionPageTests(AppTestCase):
         self.assertEqual(self.page.summary_note.text(), self.page.NO_APPOINTMENT_NOTE)
         self.assertFalse(self.page.record_button.isEnabled())
         self.page.record_payment()
-        self.warned("Please choose an appointment.")
+        self.assertEqual(self.warned(), self.page.NO_APPOINTMENT_MESSAGE)
+        self.assertIn("Appointment is required.", self.page.NO_APPOINTMENT_MESSAGE)
 
     def test_choosing_an_appointment_shows_its_payment_summary(self):
-        self.pay_directly(self.first, "500", "OR-9")
+        self.pay_directly(self.first, "500")
         self.choose(self.FIRST_LABEL)
         self.assertEqual(self.summary(),
                          {"reference": "APT-20261201-0001", "client": "Ana Cruz",
@@ -1789,11 +2294,12 @@ class TransactionPageTests(AppTestCase):
 
     def test_record_payment(self):
         self.choose(self.FIRST_LABEL)
-        self.pay(amount="1,000.50", method="E-Wallet", receipt="OR-0001", notes="first")
+        self.pay(amount="1,000.50", method="E-Wallet", notes="first")
         self.ask.assert_called_once()
         parent, title, message = self.ask.call_args.args
         self.assertEqual(title, "Record payment")
         self.assertIn("Amount: ₱1,000.50", message)
+        self.assertIn("OR number: OR-0001 (assigned automatically)", message)
         self.assertIn("Balance before this payment: ₱1,500.00", message)
         self.assertIn("A saved payment cannot be edited or deleted.", message)
         payments = self.payments()
@@ -1801,10 +2307,13 @@ class TransactionPageTests(AppTestCase):
         self.assertEqual((payments[0]["amount_centavos"], payments[0]["payment_method"],
                           payments[0]["receipt_number"]), (100050, "E-Wallet", "OR-0001"))
         self.assertEqual(self.info.call_args.args[1], "Payment recorded")
+        self.assertIn("Payment recorded successfully", self.info.call_args.args[2])
+        self.assertIn("OR number: OR-0001", self.info.call_args.args[2])
+        self.assertIn("Amount: ₱1,000.50", self.info.call_args.args[2])
         self.assertIn("Balance: ₱499.50", self.info.call_args.args[2])
         self.assertEqual(self.summary()["balance"], "₱499.50")
         self.assertEqual(self.page.form.get(),
-                         {"amount": "", "method": "E-Wallet", "receipt": "", "notes": ""})
+                         {"amount": "", "method": "E-Wallet", "notes": ""})
         self.assertEqual(self.page.table.column("receipt"), ["OR-0001"])
         self.assertEqual(self.page.table.selected_id(), payments[0]["transaction_id"])
         self.assertIn("Payment OR-0001 of ₱1,000.50 recorded", self.app.status_label.text())
@@ -1835,12 +2344,118 @@ class TransactionPageTests(AppTestCase):
         self.assertEqual(self.payments(), [])
         self.assertEqual(self.page.form.get(), self.payment(amount="1500.01"))
 
-    def test_duplicate_or_number_is_refused(self):
-        self.pay_directly(self.second, "100", "OR-0001")
+    def test_or_number_is_automatic_and_cannot_be_typed(self):
+        self.assertNotIn("receipt", self.page.form.fields)
+        self.assertNotIn("receipt", self.page.form.get())
+        self.assertEqual(self.page.form.values["receipt"].text(), self.page.OR_NUMBER_NOTE)
+        editable = [entry for entry in self.page.findChildren(QLineEdit)
+                    if "OR" in (entry.placeholderText() + entry.toolTip())]
+        self.assertEqual(editable, [])
+
+    def test_each_payment_gets_the_next_or_number(self):
+        self.pay_directly(self.second, "100")                  # OR-0001, made elsewhere
         self.choose(self.FIRST_LABEL)
-        self.pay(receipt="OR-0001")
-        self.warned()
-        self.assertEqual(len(self.payments()), 1)
+        self.pay(amount="100")
+        self.pay(amount="200")
+        self.assertEqual([p["receipt_number"] for p in self.payments()],
+                         ["OR-0001", "OR-0002", "OR-0003"])
+        self.assertEqual(self.page.table.column("receipt"), ["OR-0001", "OR-0002", "OR-0003"])
+        self.assertIn("Payment OR-0003 of ₱200.00 recorded", self.app.status_label.text())
+
+    def test_the_or_number_is_the_same_in_the_question_the_record_and_the_history(self):
+        self.pay_directly(self.second, "100")                  # OR-0001, made elsewhere
+        self.choose(self.FIRST_LABEL)
+        self.pay(amount="250")
+        shown = self.ask.call_args.args[2]
+        saved = [p for p in self.payments() if p["appointment_id"] == self.first][0]
+        self.assertIn("OR number: OR-0002 (assigned automatically)", shown)
+        self.assertEqual(saved["receipt_number"], "OR-0002")
+        self.assertIn("OR number: OR-0002", self.info.call_args.args[2])
+        self.assertEqual(self.page.table.selected_id(), saved["transaction_id"])
+        self.assertEqual(self.page.table.cell(saved["transaction_id"], "receipt"), "OR-0002")
+
+    def test_a_number_taken_before_saving_is_asked_about_again(self):
+        # Another payment (for example from a second Schedryn window) takes the
+        # number while the question is open. Nothing is saved with a number the
+        # lawyer was not shown: the question is asked again with the new number.
+        self.choose(self.FIRST_LABEL)
+
+        def answer(*args, **kwargs):
+            if self.ask.call_count == 1:
+                self.pay_directly(self.first, "100")           # takes OR-0001 meanwhile
+            return True
+
+        self.ask.side_effect = answer
+        self.pay(amount="200")
+        self.assertEqual(self.ask.call_count, 2)
+        first_question = self.ask.call_args_list[0].args[2]
+        second_question = self.ask.call_args_list[1].args[2]
+        self.assertIn("OR number: OR-0001 (assigned automatically)", first_question)
+        self.assertTrue(second_question.startswith(
+            "OR-0001 was just used by another payment, so nothing was saved yet.\n"
+            "This payment will now receive OR-0002."))
+        self.assertIn("OR number: OR-0002 (assigned automatically)", second_question)
+        self.assertIn("Balance before this payment: ₱1,400.00", second_question)
+        self.assertEqual({p["receipt_number"]: p["amount_centavos"] for p in self.payments()},
+                         {"OR-0001": 10000, "OR-0002": 20000})
+        self.warning.assert_not_called()
+        self.info.assert_called_once()
+        self.assertIn("OR number: OR-0002", self.info.call_args.args[2])
+        self.assertIn("Amount: ₱200.00", self.info.call_args.args[2])
+        self.assertEqual(self.page.table.cell(self.page.table.selected_id(), "receipt"),
+                         "OR-0002")
+        self.assertIn("Payment OR-0002 of ₱200.00 recorded", self.app.status_label.text())
+
+    def test_declining_after_the_number_changed_saves_nothing(self):
+        self.choose(self.FIRST_LABEL)
+
+        def answer(*args, **kwargs):
+            if self.ask.call_count == 1:
+                self.pay_directly(self.second, "100")          # takes OR-0001 meanwhile
+                return True
+            return False                                       # "No" to OR-0002
+
+        self.ask.side_effect = answer
+        self.pay(amount="200")
+        self.assertEqual(self.ask.call_count, 2)
+        self.assertEqual([p["appointment_id"] for p in self.payments()], [self.second])
+        self.info.assert_not_called()
+        self.warning.assert_not_called()
+        self.assertEqual(self.app.status_label.text(),
+                         "Payment not recorded. Nothing was saved.")
+        self.assertEqual(self.page.form.get(), self.payment(amount="200"))
+        self.assertEqual(self.page.table.column("receipt"), ["OR-0001"])   # history reloaded
+
+    def test_a_refused_payment_shows_no_success_message(self):
+        self.choose(self.FIRST_LABEL)
+
+        def answer(*args, **kwargs):
+            appointment_manager.cancel_appointment(self.connection, self.first)
+            return True
+
+        self.ask.side_effect = answer
+        self.pay()
+        self.assertIn("cancelled", self.warned())
+        self.info.assert_not_called()
+        self.assertEqual(self.payments(), [])
+        self.assertEqual(self.page.form.get(), self.payment())
+
+    def test_blank_amount_and_method_are_named_before_asking(self):
+        self.choose(self.FIRST_LABEL)
+        for changes, text in (({"amount": ""}, "Payment amount is required."),
+                              ({"method": ""}, "Payment method is required.")):
+            with self.subTest(changes):
+                self.warning.reset_mock()
+                self.pay(**changes)
+                self.warned(text)
+                self.assertEqual(self.page.form.get(), self.payment(**changes))
+        self.ask.assert_not_called()
+        self.assertEqual(self.payments(), [])
+
+    def test_amount_of_zero_is_explained(self):
+        self.choose(self.FIRST_LABEL)
+        self.pay(amount="0")
+        self.assertEqual(self.warned(), "Payment amount must be greater than zero.")
 
     def test_cancelled_appointment_cannot_be_paid(self):
         self.choose(self.FIRST_LABEL)
@@ -1850,7 +2465,7 @@ class TransactionPageTests(AppTestCase):
         self.assertEqual(self.payments(), [])
 
     def test_fully_paid_appointment(self):
-        self.pay_directly(self.first, "1500", "OR-1")
+        self.pay_directly(self.first, "1500")
         self.choose(self.FIRST_LABEL)
         self.assertFalse(self.page.record_button.isEnabled())
         self.assertEqual(self.page.summary_note.text(), self.page.FULLY_PAID_NOTE)
@@ -1864,32 +2479,35 @@ class TransactionPageTests(AppTestCase):
         self.assertEqual(tab.table.cell(self.first, "payment"), "Paid")
 
     def test_history_lists_payments_and_filters_them(self):
-        self.pay_directly(self.first, "500", "OR-1")
-        self.pay_directly(self.second, "700", "OR-2")
+        self.pay_directly(self.first, "500")
+        self.pay_directly(self.second, "700")
         self.page.refresh()
-        self.assertEqual(self.page.table.column("receipt"), ["OR-1", "OR-2"])
+        self.assertEqual(self.page.table.column("receipt"), ["OR-0001", "OR-0002"])
         self.assertEqual(self.page.table.values(self.payments()[0]["transaction_id"])[:5],
-                         ["2026-12-02 08:00", "OR-1", "₱500.00", "APT-20261201-0001",
+                         ["2026-12-02 08:00", "OR-0001", "₱500.00", "APT-20261201-0001",
                           "Ana Cruz"])
         self.page.search_entry.setText("ben")
         QTest.keyClick(self.page.search_entry, Qt.Key.Key_Return)
-        self.assertEqual(self.page.table.column("receipt"), ["OR-2"])
+        self.assertEqual(self.page.table.column("receipt"), ["OR-0002"])
+        self.page.search_entry.setText("or-0001")
+        self.page.search()
+        self.assertEqual(self.page.table.column("receipt"), ["OR-0001"])
         self.page.search_entry.setText("")
         self.page.date_filter_entry.setText("2026-12-01")
         self.page.search()
         self.assertEqual(self.page.table.column("receipt"), [])
         self.assertEqual(self.page.table.note.text(), "No payments match your search.")
         self.page.show_all()
-        self.assertEqual(self.page.table.column("receipt"), ["OR-1", "OR-2"])
+        self.assertEqual(self.page.table.column("receipt"), ["OR-0001", "OR-0002"])
 
     def test_history_follows_the_chosen_appointment(self):
-        self.pay_directly(self.first, "500", "OR-1")
-        self.pay_directly(self.second, "700", "OR-2")
+        self.pay_directly(self.first, "500")
+        self.pay_directly(self.second, "700")
         self.page.only_selected_check.setChecked(True)
         self.assertEqual(self.page.table.note.text(),
                          "Choose an appointment on the left to see its payments.")
         self.choose(self.SECOND_LABEL)
-        self.assertEqual(self.page.table.column("receipt"), ["OR-2"])
+        self.assertEqual(self.page.table.column("receipt"), ["OR-0002"])
 
     def test_invalid_payment_date_filter_shows_a_warning(self):
         self.page.date_filter_entry.setText("yesterday")
@@ -1938,6 +2556,8 @@ class TransactionPageTests(AppTestCase):
             self.pay()
         self.assertEqual(self.error.call_args.args[1], gui_qt.DATABASE_ERROR_TITLE)
         self.assertEqual(self.page.form.get(), self.payment())
+        self.info.assert_not_called()                  # no success message
+        self.assertEqual(self.payments(), [])
 
     def test_cancelled_appointments_are_not_found(self):
         appointment_manager.cancel_appointment(self.connection, self.second)
@@ -1955,10 +2575,7 @@ class TransactionPageTests(AppTestCase):
 
     def test_other_manager_refusals(self):
         self.choose(self.FIRST_LABEL)
-        cases = {"no method": self.payment(method=""),
-                 "no OR number": self.payment(receipt="  "),
-                 "OR number with a space": self.payment(receipt="OR 0001"),
-                 "notes too long": self.payment(notes="x" * 501)}
+        cases = {"notes too long": self.payment(notes="x" * 501)}
         for label, values in cases.items():
             with self.subTest(label):
                 self.warning.reset_mock()

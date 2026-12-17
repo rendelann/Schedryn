@@ -1,4 +1,4 @@
-"""
+r"""
 main.py - Schedryn (start the program here).
 
 Starting the program (Schedryn.md, sections 1.1 and 2.5):
@@ -16,7 +16,16 @@ cannot be built), the details and the traceback are written to
 data/error_log.txt, a message explains what happened, the connection is
 closed and the program stops. Nothing fails silently.
 
-Run with:  python main.py
+Run from the project root (the folder with requirements.txt), using the
+project's virtual environment:
+
+    .\run_schedryn.bat
+or  .\.venv\Scripts\python.exe .\Legal_Management_System\legal_management_system\main.py
+or, with the virtual environment activated (.\.venv\Scripts\Activate.ps1):
+    python .\Legal_Management_System\legal_management_system\main.py
+
+If PyQt6 is missing (usually: a Python other than the project's .venv was
+used), a short message says how to install it, instead of a traceback.
 
 The window is built with PyQt6 (gui_qt.py). The earlier console menu has been
 retired; its modules (appointment_system.py, transaction_system.py and
@@ -29,7 +38,19 @@ import sqlite3
 import sys
 import traceback
 
-from PyQt6.QtWidgets import QApplication
+MISSING_PYQT_MESSAGE = (
+    "Schedryn needs PyQt6, which is not installed for this Python:\n"
+    "  " + sys.executable + "\n\n"
+    "From the project root (the folder with requirements.txt), install it into the\n"
+    "project's virtual environment and start Schedryn with that environment:\n"
+    "  python -m venv .venv                      (only if .venv does not exist yet)\n"
+    "  .\\.venv\\Scripts\\python.exe -m pip install -r requirements.txt\n"
+    "  .\\run_schedryn.bat")
+
+try:
+    from PyQt6.QtWidgets import QApplication
+except ImportError:                    # PyQt6 is not installed for this Python
+    raise SystemExit(MISSING_PYQT_MESSAGE) from None
 
 import database
 import file_handler
@@ -55,11 +76,13 @@ def open_database(db_path: database.DbPath | None = None) -> sqlite3.Connection:
 
 
 def make_application() -> QApplication:
-    """The one Qt application of the program (an existing one is reused)."""
+    """The one Qt application of the program (an existing one is reused),
+    in Schedryn's light colours whatever the Windows colour mode."""
     application = QApplication.instance()
     if application is None:
         application = QApplication(sys.argv)
     application.setApplicationName("Schedryn")
+    gui_qt.apply_light_theme(application)
     return application
 
 
