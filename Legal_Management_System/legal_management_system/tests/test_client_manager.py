@@ -2,11 +2,16 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from datetime import datetime
 
 import client_manager
 import database
 
-CLIENT_KEYS = {"client_id", "name", "client_type", "contact", "email", "address"}
+CLIENT_KEYS = {"client_id", "name", "client_type", "contact", "email", "address",
+               "created_at"}
+# When the test clients are added (the clock passed to add_client).
+ADDED_AT = datetime(2026, 12, 1, 9, 30, 15)
+ADDED_AT_TEXT = "2026-12-01 09:30:15"
 
 
 class ClientManagerTestCase(unittest.TestCase):
@@ -23,7 +28,7 @@ class ClientManagerTestCase(unittest.TestCase):
     def add(self, name="Ana Cruz", client_type="Individual", contact="09171234567",
             email="", address=""):
         return client_manager.add_client(
-            self.connection, name, client_type, contact, email, address)
+            self.connection, name, client_type, contact, email, address, now=ADDED_AT)
 
     def count(self):
         return self.connection.execute("SELECT COUNT(*) FROM clients").fetchone()[0]
@@ -231,7 +236,8 @@ class ListAndGetTests(ClientManagerTestCase):
         self.assertIs(type(client), dict)
         self.assertEqual(client, {"client_id": client_id, "name": "Ana Cruz",
                                   "client_type": "Individual", "contact": "09171234567",
-                                  "email": None, "address": None})
+                                  "email": None, "address": None,
+                                  "created_at": ADDED_AT_TEXT})
 
     def test_missing_client_raises_value_error(self):
         with self.assertRaises(ValueError):
@@ -258,7 +264,8 @@ class UpdateClientTests(ClientManagerTestCase):
         self.assertEqual(updated, {
             "client_id": self.client_id, "name": "Cruz Law Office",
             "client_type": "Business / Organization", "contact": "0281234567",
-            "email": "office@cruz.ph", "address": "Makati City"})
+            "email": "office@cruz.ph", "address": "Makati City",
+            "created_at": ADDED_AT_TEXT})                 # kept from when it was added
         self.assertEqual(client_manager.get_client(self.connection, self.client_id), updated)
 
     def test_clearing_email_and_address_stores_null(self):
@@ -333,6 +340,38 @@ class DatabaseErrorTests(ClientManagerTestCase):
         with self.assertRaises(sqlite3.Error):
             self.add()
 
+
+class CheckClientTests(ClientManagerTestCase):
+    """check_client: the same checks as add_client, without saving."""
+
+    def test_returns_the_details_as_they_would_be_saved(self):
+        self.assertEqual(
+            client_manager.check_client("  Ana Cruz ", "Individual", "0917 123 4567",
+                                        "", " Quezon City "),
+            {"name": "Ana Cruz", "client_type": "Individual", "contact": "09171234567",
+             "email": None, "address": "Quezon City"})
+        self.assertEqual(self.count(), 0)
+
+    def test_refuses_what_add_client_refuses(self):
+        cases = {"blank name": ("", "Individual", "09171234567"),
+                 "unknown type": ("Ana Cruz", "Partnership", "09171234567"),
+                 "bad contact": ("Ana Cruz", "Individual", "12345")}
+        for label, details in cases.items():
+            with self.subTest(label):
+                with self.assertRaises(ValueError) as checked:
+                    client_manager.check_client(*details)
+                with self.assertRaises(ValueError) as added:
+                    self.add(*details)
+                self.assertEqual(str(checked.exception), str(added.exception))
+        self.assertEqual(self.count(), 0)
+
+    def test_the_time_added_is_the_clock_by_default(self):
+        before = datetime.now().replace(microsecond=0)
+        client = client_manager.add_client(self.connection, "Ana Cruz", "Individual",
+                                           "09171234567")
+        after = datetime.now()
+        added = datetime.strptime(client["created_at"], database.TIMESTAMP_FORMAT)
+        self.assertTrue(before <= added <= after)
 
 if __name__ == "__main__":
     unittest.main()

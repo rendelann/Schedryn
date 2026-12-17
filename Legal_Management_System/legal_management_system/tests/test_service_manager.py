@@ -2,11 +2,16 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from datetime import datetime
 
 import database
 import service_manager
 
-SERVICE_KEYS = {"service_id", "name", "category", "price_centavos", "duration_min", "status"}
+SERVICE_KEYS = {"service_id", "name", "category", "price_centavos", "duration_min", "status",
+                "created_at"}
+# When the test services are added (the clock passed to add_service).
+ADDED_AT = datetime(2026, 12, 1, 9, 30, 15)
+ADDED_AT_TEXT = "2026-12-01 09:30:15"
 
 
 class ServiceManagerTestCase(unittest.TestCase):
@@ -23,7 +28,7 @@ class ServiceManagerTestCase(unittest.TestCase):
     def add(self, name="Legal Consultation", category="Consultation",
             fee_text="1,500.00", duration_text="60"):
         return service_manager.add_service(
-            self.connection, name, category, fee_text, duration_text)
+            self.connection, name, category, fee_text, duration_text, now=ADDED_AT)
 
     def count(self):
         return self.connection.execute("SELECT COUNT(*) FROM services").fetchone()[0]
@@ -74,7 +79,7 @@ class ListAndGetTests(ServiceManagerTestCase):
         self.assertEqual(service, {
             "service_id": added["service_id"], "name": "Legal Consultation",
             "category": "Consultation", "price_centavos": 150000,
-            "duration_min": 60, "status": "Active"})
+            "duration_min": 60, "status": "Active", "created_at": ADDED_AT_TEXT})
 
     def test_missing_service_raises_value_error(self):
         with self.assertRaises(ValueError):
@@ -177,7 +182,8 @@ class UpdateServiceTests(ServiceManagerTestCase):
         self.assertEqual(updated, {
             "service_id": self.service_id, "name": "Extended Consultation",
             "category": "Legal Representation", "price_centavos": 225075,
-            "duration_min": 90, "status": "Active"})
+            "duration_min": 90, "status": "Active",
+            "created_at": ADDED_AT_TEXT})                 # kept from when it was added
         self.assertEqual(service_manager.get_service(self.connection, self.service_id), updated)
 
     def test_update_keeps_inactive_status(self):
@@ -271,6 +277,63 @@ class DatabaseErrorTests(ServiceManagerTestCase):
         with self.assertRaises(sqlite3.Error):
             self.add()
 
+
+class CheckServiceTests(ServiceManagerTestCase):
+    """check_service and check_status_change: the same checks, without saving."""
+
+    def test_returns_the_details_as_they_would_be_saved(self):
+        self.assertEqual(
+            service_manager.check_service(self.connection, " Court Appearance ",
+                                          "Legal Representation", "5,000.50", "120"),
+            {"name": "Court Appearance", "category": "Legal Representation",
+             "price_centavos": 500050, "duration_min": 120})
+        self.assertEqual(self.count(), 0)
+
+    def test_refuses_what_saving_refuses(self):
+        self.add()
+        cases = {"taken name": ("Legal Consultation", "Consultation", "100", "30"),
+                 "negative fee": ("Advice", "Consultation", "-5", "30"),
+                 "zero minutes": ("Advice", "Consultation", "100", "0"),
+                 "minutes not whole": ("Advice", "Consultation", "100", "45.5"),
+                 "unknown category": ("Advice", "Gardening", "100", "30")}
+        for label, details in cases.items():
+            with self.subTest(label):
+                with self.assertRaises(ValueError):
+                    service_manager.check_service(self.connection, *details)
+        self.assertEqual(self.count(), 1)
+
+    def test_a_service_may_keep_its_own_name_when_edited(self):
+        service = self.add()
+        checked = service_manager.check_service(self.connection, "Legal Consultation",
+                                                "Consultation", "1800", "75",
+                                                service["service_id"])
+        self.assertEqual(checked["duration_min"], 75)
+        with self.assertRaises(ValueError):
+            service_manager.check_service(self.connection, "Advice", "Consultation",
+                                          "1800", "75", 999)          # no such service
+
+    def test_status_change_is_checked_without_saving(self):
+        service_id = self.add()["service_id"]
+        self.assertEqual(service_manager.check_status_change(self.connection, service_id,
+                                                             activate=False)["status"],
+                         "Active")
+        with self.assertRaises(ValueError):
+            service_manager.check_status_change(self.connection, service_id, activate=True)
+        self.assertEqual(service_manager.get_service(self.connection, service_id)["status"],
+                         "Active")
+        self.assertFalse(self.connection.in_transaction)
+
+    def test_status_changes_keep_the_time_added(self):
+        service_id = self.add()["service_id"]
+        service_manager.deactivate_service(self.connection, service_id)
+        service = service_manager.activate_service(self.connection, service_id)
+        self.assertEqual(service["created_at"], ADDED_AT_TEXT)
+
+    def test_default_services_get_the_time_they_were_added(self):
+        moment = datetime(2026, 12, 18, 8, 0, 5)
+        database.seed_default_services(self.connection, now=moment)
+        times = {s["created_at"] for s in service_manager.list_services(self.connection)}
+        self.assertEqual(times, {"2026-12-18 08:00:05"})
 
 if __name__ == "__main__":
     unittest.main()

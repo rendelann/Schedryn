@@ -20,7 +20,7 @@ import sys
 import tempfile
 import unittest
 from collections import Counter
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from unittest import mock
 
@@ -28,7 +28,8 @@ from PyQt6 import sip
 from PyQt6.QtCore import QDate, QEvent, QPoint, QPointF, QRect, Qt, QTimer
 from PyQt6.QtGui import QColor, QPainter, QPalette, QPixmap, QWheelEvent
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication, QLabel, QLineEdit, QMessageBox, QPushButton
+from PyQt6.QtWidgets import (QApplication, QLabel, QLineEdit, QMessageBox, QPushButton,
+                             QSpinBox)
 
 import appointment_manager
 import client_manager
@@ -129,6 +130,18 @@ class QtTestCase(unittest.TestCase):
     def error_log_text(self):
         with open(self.error_log, "r", encoding="utf-8") as log:
             return log.read()
+
+    def succeeded(self, message):
+        """The one success message shown: titled Success, exactly message (short:
+        it never repeats the record's details)."""
+        self.info.assert_called_once()
+        self.assertEqual(self.info.call_args.args[1:], (gui_qt.SUCCESS_TITLE, message))
+
+    def last_success(self):
+        """The message of the latest success dialog (after several actions)."""
+        parent, title, message = self.info.call_args.args
+        self.assertEqual(title, gui_qt.SUCCESS_TITLE)
+        return message
 
     def warned(self, text=None):
         """The one warning shown (its message); text must be part of it if given."""
@@ -601,6 +614,15 @@ class DashboardTests(AppTestCase):
         self.assertIn("disk I/O error", message)
         self.assertIn("(while a database action in the window)", self.error_log_text())
 
+    def test_todays_schedule_follows_the_appointment_date_not_the_booking_time(self):
+        today = self.book("2026-12-02", "09:00")          # booked yesterday, for today
+        appointment_manager.create_appointment(           # booked today, for tomorrow
+            self.connection, self.ana, self.consultation, "Land title concern", "",
+            "2026-12-03", "09:00", False, NOW)
+        self.app.show_page("dashboard")
+        self.assertEqual(self.app.pages["dashboard"].table.row_ids(), [today])
+        self.assertEqual(self.card("today"), "1")
+
 
 class ActionTests(AppTestCase):
     """run_action: how the window reports what the managers say."""
@@ -841,6 +863,190 @@ class DialogTests(AppTestCase):
         self.assertIn(gui_qt.TEXT_DARK, colours)                         # the day numbers
         self.assertIn(gui_qt.NAVY, colours)                              # month and year bar
 
+    # --- Button words, destructive actions and the gold edge -------------------------
+
+    def asked_box(self, answer, **options):
+        """The question ask_yes_no shows (answered with answer), and its result."""
+        shown = []
+
+        def run(box):
+            shown.append(box)
+            return answer
+
+        with mock.patch.object(QMessageBox, "exec", run):
+            result = REAL_DIALOGS["ask_yes_no"](self.app, "Cancel appointment",
+                                                self.MESSAGE, **options)
+        box = shown[0]
+        self.addCleanup(box.deleteLater)
+        return box, result
+
+    def test_questions_name_their_answers(self):
+        box, result = self.asked_box(QMessageBox.StandardButton.Yes,
+                                     yes_text="Save Changes", no_text="Keep Editing")
+        self.assertTrue(result)
+        yes = box.button(QMessageBox.StandardButton.Yes)
+        no = box.button(QMessageBox.StandardButton.No)
+        self.assertEqual((yes.text(), no.text()), ("Save Changes", "Keep Editing"))
+        self.assertIs(box.defaultButton(), no)                 # the safe answer
+        self.assertIsNone(yes.property("destructive"))
+
+    def test_a_destructive_answer_is_marked(self):
+        box, result = self.asked_box(QMessageBox.StandardButton.No, warning=True,
+                                     yes_text="Cancel Appointment",
+                                     no_text="Keep Appointment", destructive=True)
+        self.assertFalse(result)
+        self.assertEqual(box.icon(), QMessageBox.Icon.Warning)
+        self.assertEqual(box.button(QMessageBox.StandardButton.Yes).property("destructive"),
+                         "true")
+        self.assertIs(box.defaultButton(), box.button(QMessageBox.StandardButton.No))
+
+    def test_a_destructive_answer_is_drawn_in_red_and_the_dialog_has_a_gold_edge(self):
+        for palette in (gui_qt.light_palette(), dark_mode_palette()):
+            with self.subTest(palette=palette.color(QPalette.ColorRole.Window).name()):
+                self.use_palette(palette)
+                box, _ = self.asked_box(QMessageBox.StandardButton.No, destructive=True,
+                                        yes_text="Discard Changes", no_text="Keep Editing")
+                self.addCleanup(box.hide)
+                box.show()
+                process_events()
+                yes = box.button(QMessageBox.StandardButton.Yes)
+                no = box.button(QMessageBox.StandardButton.No)
+                self.assertIn(gui_qt.DANGER, self.drawn_colours(box, yes))
+                self.assertNotIn(gui_qt.DANGER, self.drawn_colours(box, no))
+                image = box.grab().toImage()
+                top = Counter(image.pixelColor(x, 1).name().upper()
+                              for x in range(image.width()))
+                self.assertEqual(top.most_common(1)[0][0], gui_qt.GOLD)
+                self.assert_readable_message(box)
+                box.hide()
+
+    def assert_readable_message(self, box):
+        colours = self.drawn_colours(box, box.findChild(QLabel, "qt_msgbox_label"))
+        self.assertEqual(colours.most_common(1)[0][0], gui_qt.WHITE)
+        self.assertIn(gui_qt.TEXT_DARK, colours)
+
+    def test_confirm_and_discard_questions_go_through_ask_yes_no(self):
+        self.ask.return_value = False
+        self.assertFalse(gui_qt.confirm(self.app, "Add client", "Add?", "Add Client"))
+        self.ask.assert_called_with(self.app, "Add client", "Add?", warning=False,
+                                    yes_text="Add Client", no_text="Cancel",
+                                    destructive=False)
+        self.assertFalse(gui_qt.ask_discard_changes(self.app, "the New Client form"))
+        parent, title, message = self.ask.call_args.args
+        self.assertEqual(title, "Discard unsaved changes?")
+        self.assertIn("the New Client form", message)
+        self.assertEqual(self.ask.call_args.kwargs,
+                         {"warning": True, "yes_text": "Discard Changes",
+                          "no_text": "Keep Editing", "destructive": True})
+
+    def test_searching_and_selecting_show_no_dialogs(self):
+        management = self.app.pages["appointments"]
+        self.app.show_page("appointments")
+        management.appointments.search_entry.setText("Ana")
+        management.open_tab(management.clients)
+        management.clients.search_entry.setText("zzz")
+        self.app.show_page("transactions")
+        self.app.show_page("dashboard")
+        for dialog in (self.ask, self.info, self.warning, self.error):
+            dialog.assert_not_called()
+
+
+class BlankDateFieldTests(AppTestCase):
+    """DateField(blank_until_chosen=True): a calendar date field that starts
+    blank and accepts any date from its earliest one (past dates too). No
+    form uses it at the moment: the Notarial Register's entry date is now
+    recorded automatically. These checks keep the field itself working."""
+
+    def setUp(self):
+        super().setUp()
+        self.field = gui_qt.DateField(date(1900, 1, 1), self.app.centralWidget(),
+                                      blank_until_chosen=True)
+        self.field.setGeometry(10, 10, 140, 30)
+        self.addCleanup(self.field.deleteLater)
+
+    def test_it_needs_an_earliest_date(self):
+        with self.assertRaises(ValueError):
+            gui_qt.DateField(blank_until_chosen=True)
+
+    def test_it_starts_blank(self):
+        self.assertTrue(self.field.calendarPopup())
+        self.assertEqual(self.field.displayFormat(), "yyyy-MM-dd")
+        self.assertTrue(self.field.is_blank())
+        self.assertEqual(self.field.text(), "")
+        self.field.setText("2026-11-30")
+        self.assertEqual(self.field.text(), "2026-11-30")
+        self.field.setText("")                            # blank again
+        self.assertEqual(self.field.text(), "")
+
+    def test_it_shows_a_calendar_icon(self):
+        image = self.field.grab().toImage()
+        button = range(self.field.width() - gui_qt.DateField.BUTTON_WIDTH, self.field.width())
+        colours = {image.pixelColor(x, y).name().upper()
+                   for x in button for y in range(self.field.height())}
+        self.assertIn(gui_qt.NAVY, colours)
+        self.assertIn(gui_qt.GOLD, colours)
+
+    def test_the_calendar_opens_on_this_month_and_a_click_chooses_the_date(self):
+        self.app.show()
+        self.field.show()
+        process_events()
+        calendar = self.field.calendarWidget()
+        self.assertFalse(calendar.isVisible())
+        QTest.mouseClick(self.field, Qt.MouseButton.LeftButton,
+                         pos=QPoint(self.field.width() - gui_qt.DateField.BUTTON_WIDTH // 2,
+                                    self.field.height() // 2))
+        process_events()
+        self.assertTrue(calendar.isVisible())
+        today = QDate.currentDate()                       # a blank field opens on this month
+        self.assertEqual((calendar.yearShown(), calendar.monthShown()),
+                         (today.year(), today.month()))
+        calendar.setCurrentPage(2026, 11)
+        calendar.setSelectedDate(QDate(2026, 11, 30))
+        calendar.clicked.emit(QDate(2026, 11, 30))       # the user clicks 30 November
+        process_events()
+        self.assertFalse(calendar.isVisible())
+        self.assertEqual(self.field.text(), "2026-11-30")
+
+    def test_past_days_are_not_greyed_out(self):
+        calendar = self.field.calendarWidget()
+
+        def drawn(day):
+            calendar.setCurrentPage(day.year(), day.month())
+            pixmap = QPixmap(40, 30)
+            pixmap.fill(QColor(gui_qt.WHITE))
+            painter = QPainter(pixmap)
+            calendar.paintCell(painter, QRect(0, 0, 40, 30), day)
+            painter.end()
+            image = pixmap.toImage()
+            return {image.pixelColor(x, y).name().upper() for x in range(40) for y in range(30)}
+
+        for day in (QDate(2019, 5, 20), QDate(2026, 11, 2), QDate(1900, 1, 1)):
+            with self.subTest(day.toString("yyyy-MM-dd")):
+                self.assertNotIn(gui_qt.TEXT_DISABLED, drawn(day))
+
+    def test_a_date_can_be_typed_into_the_blank_field(self):
+        self.app.show()
+        self.field.show()
+        process_events()
+        self.field.setFocus()
+        QTest.keyClicks(self.field, "20251114")
+        self.assertEqual(self.field.text(), "2025-11-14")
+
+    def test_the_calendar_is_readable_in_dark_mode(self):
+        previous = QPalette(APPLICATION.palette())
+        self.addCleanup(APPLICATION.setPalette, previous)
+        APPLICATION.setPalette(dark_mode_palette())
+        calendar = self.field.calendarWidget()
+        calendar.resize(330, 220)
+        colours = Counter()
+        image = calendar.grab().toImage()
+        for x in range(image.width()):
+            for y in range(image.height()):
+                colours[image.pixelColor(x, y).name().upper()] += 1
+        self.assertEqual(colours.most_common(1)[0][0], gui_qt.WHITE)     # the days' background
+        self.assertIn(gui_qt.TEXT_DARK, colours)                         # the day numbers
+        self.assertIn(gui_qt.NAVY, colours)                              # month and year bar
+
 
 class MatchingChoicesTests(unittest.TestCase):
 
@@ -976,8 +1182,15 @@ class ClientsTabTests(ManagementTabTestCase):
         self.assertEqual(self.client_count(), 3)
         self.assertIn("Carla Santos", self.names())
         self.assertEqual(self.app.status_label.text(), "Client Carla Santos added.")
-        self.assertEqual(self.tab.form.value("name"), "Carla Santos")   # cleaned by the manager
-        self.assertEqual(self.tab.form.title_label.text(), "Edit Client")
+        # Saved at once (an ordinary Add asks nothing), then one short message.
+        self.ask.assert_not_called()
+        self.succeeded("Client added successfully.")
+        # The form is cleared for the next client; the new one is not selected.
+        self.assertEqual(self.tab.form.get(), {key: "" for key in self.tab.form.get()})
+        self.assertEqual(self.tab.form.title_label.text(), "New Client")
+        self.assertIsNone(self.tab.selected_id)
+        self.assertIsNone(self.tab.table.selected_id())
+        self.assertFalse(self.tab.form.is_dirty())
 
     def test_new_client_is_listed_even_during_a_search(self):
         self.tab.search_entry.setText("ben")
@@ -1067,7 +1280,10 @@ class ClientsTabTests(ManagementTabTestCase):
                     and self.tab.clear_button.text() == "Cancel Edit")
 
         self.fill(self.tab, **self.new_client())
-        self.tab.add_button.click()                       # the saved client stays open
+        self.tab.add_button.click()                       # back to an empty New form
+        self.assertFalse(editing())
+        added = client_manager.list_clients(self.connection, "Carla")[0]["client_id"]
+        self.click_row(self.tab.table, added)             # one click opens it for editing
         self.assertTrue(editing())
         self.tab.form.set_value("address", "Pasig City")
         self.tab.save_button.click()
@@ -1093,6 +1309,195 @@ class ClientsTabTests(ManagementTabTestCase):
             self.tab.add_button.click()
         self.assertEqual(self.error.call_args.args[1], gui_qt.DATABASE_ERROR_TITLE)
         self.assertEqual(self.tab.form.get()["name"], "Carla Santos")
+
+    # --- New and Edit modes: confirmations, success, unsaved changes ----------------
+
+    def kwargs(self):
+        return self.ask.call_args.kwargs
+
+    def test_adding_asks_no_question(self):
+        self.ask.return_value = False                 # would stop it, if anything asked
+        self.fill(self.tab, **self.new_client())
+        self.tab.add_button.click()
+        self.ask.assert_not_called()
+        self.assertEqual(self.client_count(), 3)
+        self.succeeded("Client added successfully.")
+        self.warning.assert_not_called()
+
+    def test_a_refused_client_shows_no_success_and_keeps_the_form(self):
+        self.fill(self.tab, **self.new_client(name="Ana Cruz", contact="12345"))
+        self.tab.add_button.click()
+        self.warned()
+        self.info.assert_not_called()
+        self.ask.assert_not_called()
+        self.assertEqual(self.tab.form.get(), self.new_client(name="Ana Cruz",
+                                                              contact="12345"))
+        self.assertEqual(self.client_count(), 2)
+
+    def test_a_database_problem_while_adding_shows_no_success(self):
+        self.fill(self.tab, **self.new_client())
+        with mock.patch.object(client_manager, "add_client",
+                               side_effect=sqlite3.OperationalError("disk I/O error")):
+            self.tab.add_button.click()
+        self.error.assert_called_once()
+        self.info.assert_not_called()
+        self.assertEqual(self.tab.form.get(), self.new_client())       # kept
+        self.assertEqual(self.client_count(), 2)
+
+    def test_invalid_details_are_refused_before_asking(self):
+        self.fill(self.tab, **self.new_client(contact="12345"))
+        self.tab.add_button.click()
+        self.warned("Contact number must be")
+        self.ask.assert_not_called()
+        self.assertEqual(self.client_count(), 2)
+        self.assertEqual(self.tab.form.get(), self.new_client(contact="12345"))
+
+    def test_one_click_opens_a_client_in_edit_mode(self):
+        self.click_row(self.tab.table, self.ana)
+        self.assertEqual(self.tab.form.title_label.text(), "Edit Client")
+        self.assertEqual(self.tab.form.value("name"), "Ana Cruz")
+        self.assertFalse(self.tab.add_button.isEnabled())
+        self.assertTrue(self.tab.save_button.isEnabled())
+        self.assertEqual(self.tab.clear_button.text(), "Cancel Edit")
+        self.assertFalse(self.tab.form.is_dirty())
+        self.ask.assert_not_called()
+
+    def test_saving_changes_asks_first_and_keeps_the_client_selected(self):
+        self.click_row(self.tab.table, self.ana)
+        self.tab.form.set_value("address", "Pasig City")
+        self.tab.save_button.click()
+        # Only the short question: no name, changed fields or details.
+        self.ask.assert_called_once_with(
+            self.app, "Save Changes", "Are you sure you want to save the changes?",
+            warning=False, yes_text="Save Changes", no_text="Keep Editing",
+            destructive=False)
+        self.assertEqual(client_manager.get_client(self.connection, self.ana)["address"],
+                         "Pasig City")
+        self.succeeded("Client updated successfully.")
+        self.assertEqual(self.tab.selected_id, self.ana)
+        self.assertEqual(self.tab.table.selected_id(), self.ana)
+        self.assertFalse(self.tab.form.is_dirty())
+
+    def test_keep_editing_saves_nothing_and_stays_in_edit_mode(self):
+        self.click_row(self.tab.table, self.ana)
+        self.tab.form.set_value("address", "Pasig City")
+        self.ask.return_value = False
+        self.tab.save_button.click()
+        self.assertEqual(client_manager.get_client(self.connection, self.ana)["address"],
+                         "Quezon City")
+        self.assertEqual(self.tab.form.value("address"), "Pasig City")
+        self.assertEqual(self.tab.selected_id, self.ana)
+        self.assertTrue(self.tab.form.is_dirty())
+        self.info.assert_not_called()
+
+    def test_saving_without_changes_asks_nothing(self):
+        self.click_row(self.tab.table, self.ana)
+        self.tab.save_button.click()
+        self.ask.assert_not_called()
+        self.assertEqual(self.info.call_args.args[1], "No changes to save")
+
+    def test_cancel_edit_without_changes_asks_nothing(self):
+        self.click_row(self.tab.table, self.ana)
+        self.tab.clear_button.click()
+        self.ask.assert_not_called()
+        self.assertEqual(self.tab.form.title_label.text(), "New Client")
+        self.assertIsNone(self.tab.table.selected_id())
+
+    def test_cancel_edit_with_changes_asks_to_discard_them(self):
+        self.click_row(self.tab.table, self.ana)
+        self.tab.form.set_value("name", "Ana C. Cruz")
+        self.ask.return_value = False                     # Keep Editing
+        self.tab.clear_button.click()
+        self.assertEqual((self.kwargs()["yes_text"], self.kwargs()["no_text"]),
+                         ("Discard Changes", "Keep Editing"))
+        self.assertIn("the client form (editing Ana Cruz)", self.ask.call_args.args[2])
+        self.assertEqual(self.tab.form.value("name"), "Ana C. Cruz")
+        self.assertEqual(self.tab.selected_id, self.ana)
+        self.ask.return_value = True                      # Discard Changes
+        self.tab.clear_button.click()
+        self.assertEqual(self.tab.form.title_label.text(), "New Client")
+        self.assertEqual(self.tab.form.value("name"), "")
+        self.assertEqual(client_manager.get_client(self.connection, self.ana)["name"],
+                         "Ana Cruz")
+
+    def test_clearing_a_typed_new_client_asks_first(self):
+        self.fill(self.tab, **self.new_client())
+        self.ask.return_value = False
+        self.tab.clear_button.click()
+        self.assertIn("the New Client form", self.ask.call_args.args[2])
+        self.assertEqual(self.tab.form.get(), self.new_client())
+        self.ask.return_value = True
+        self.tab.clear_button.click()
+        self.assertEqual(self.tab.form.value("name"), "")
+        self.assertEqual(self.client_count(), 2)
+
+    def test_choosing_another_client_with_unsaved_changes_asks_first(self):
+        self.click_row(self.tab.table, self.ana)
+        self.tab.form.set_value("address", "Pasig City")
+        self.ask.return_value = False                     # Keep Editing
+        self.click_row(self.tab.table, self.ben)
+        self.assertEqual(self.tab.selected_id, self.ana)
+        self.assertEqual(self.tab.table.selected_id(), self.ana)
+        self.assertEqual(self.tab.form.value("address"), "Pasig City")
+        self.ask.return_value = True                      # Discard Changes
+        self.click_row(self.tab.table, self.ben)
+        self.assertEqual(self.tab.selected_id, self.ben)
+        self.assertEqual(self.tab.form.value("name"), "Ben Reyes")
+        self.assertEqual(client_manager.get_client(self.connection, self.ana)["address"],
+                         "Quezon City")
+
+    def test_choosing_another_client_without_changes_asks_nothing(self):
+        self.click_row(self.tab.table, self.ana)
+        self.click_row(self.tab.table, self.ben)
+        self.ask.assert_not_called()
+        self.assertEqual(self.tab.form.value("name"), "Ben Reyes")
+
+    def test_added_on_is_recorded_shown_and_kept_when_editing(self):
+        self.app.clock = lambda: datetime(2026, 12, 2, 14, 5, 9)
+        self.fill(self.tab, **self.new_client())
+        self.tab.add_button.click()
+        carla = client_manager.list_clients(self.connection, "Carla")[0]
+        self.assertEqual(carla["created_at"], "2026-12-02 14:05:09")
+        self.assertTrue(self.tab.form.values["created"].isHidden())    # New mode: none
+        self.app.clock = lambda: datetime(2026, 12, 9, 10, 0)
+        self.click_row(self.tab.table, carla["client_id"])
+        self.assertFalse(self.tab.form.values["created"].isHidden())
+        self.assertEqual(self.tab.form.values["created"].text(), "2026-12-02 14:05")
+        self.tab.form.set_value("address", "Pasig City")
+        self.tab.save_button.click()
+        self.assertEqual(client_manager.get_client(self.connection, carla["client_id"])
+                         ["created_at"], "2026-12-02 14:05:09")        # never changed
+
+    def test_an_older_client_without_a_creation_time_says_so(self):
+        with database.write_transaction(self.connection):
+            old = self.connection.execute(
+                "INSERT INTO clients (name, client_type, contact) "
+                "VALUES ('Old Client', 'Individual', '09170000001')").lastrowid
+        self.tab.refresh()
+        self.click_row(self.tab.table, old)
+        self.assertEqual(self.tab.form.values["created"].text(), gui_qt.NOT_RECORDED_TIME)
+        self.tab.form.set_value("address", "Davao City")
+        self.tab.save_button.click()
+        self.assertIsNone(client_manager.get_client(self.connection, old)["created_at"])
+
+
+    def test_saving_changes_checks_the_details_before_asking(self):
+        self.click_row(self.tab.table, self.ana)
+        self.tab.form.set_value("contact", "12345")
+        self.tab.save_button.click()
+        self.warned("Contact number")
+        self.ask.assert_not_called()
+        self.info.assert_not_called()
+        self.assertEqual(client_manager.get_client(self.connection, self.ana)["contact"],
+                         "09171234567")
+        self.assertEqual(self.tab.form.value("contact"), "12345")     # kept
+        self.assertEqual(self.tab.selected_id, self.ana)              # still editing
+
+    def test_no_changes_message_is_short(self):
+        self.click_row(self.tab.table, self.ana)
+        self.tab.save_button.click()
+        self.assertEqual(self.info.call_args.args[1:],
+                         ("No changes to save", "There are no changes to save."))
 
 
 class ServicesTabTests(ManagementTabTestCase):
@@ -1199,8 +1604,8 @@ class ServicesTabTests(ManagementTabTestCase):
                   "duration": "60"}
         cases = {"name": "Name is required.", "category": "Category is required.",
                  "fee": "Fee is required. Please enter the fee in pesos",
-                 "duration": "Duration is required. Please enter the duration in whole "
-                             "minutes"}
+                 "duration": "Duration is required. Please choose a duration from the "
+                             "list, or choose Custom and enter the number of minutes."}
         for key, text in cases.items():
             with self.subTest(key):
                 self.warning.reset_mock()
@@ -1258,6 +1663,199 @@ class ServicesTabTests(ManagementTabTestCase):
                          ["Legal Consultation", "Inactive", "Consultation", "₱2,000.00",
                           "60 min"])
         self.assertEqual(len(page.services.table.row_ids()), len(database.DEFAULT_SERVICES))
+
+    # --- Duration presets, confirmations and unsaved changes -------------------------
+
+    def duration(self):
+        return self.tab.form.fields["duration"]
+
+    def new_service(self, **changes):
+        return {"name": "Last Will and Testament", "category": "Document Preparation",
+                "fee": "2500", "duration": "45", **changes}
+
+    def test_duration_offers_the_usual_minutes_and_custom(self):
+        field = self.duration()
+        self.assertEqual(field.choice.values(),
+                         ["15 minutes", "30 minutes", "45 minutes", "60 minutes",
+                          "90 minutes", "120 minutes", "Custom"])
+        self.assertIsInstance(field.minutes, QSpinBox)
+        self.assertTrue(field.minutes.isHidden())          # only for Custom
+        field.choice.set_text("Custom")
+        self.assertFalse(field.minutes.isHidden())
+        self.assertEqual(field.text(), "")                 # no minutes typed yet
+        field.minutes.setValue(75)
+        self.assertEqual(field.text(), "75")
+        field.choice.set_text("30 minutes")
+        self.assertTrue(field.minutes.isHidden())
+        self.assertEqual(field.text(), "30")
+
+    def test_the_minutes_box_takes_whole_positive_numbers_only(self):
+        box = self.duration().minutes
+        box.setValue(-5)
+        self.assertEqual(box.value(), 0)                   # below 1: nothing entered
+        self.assertEqual(box.minimum(), 0)
+
+    def test_a_custom_duration_is_saved(self):
+        self.fill(self.tab, **self.new_service(duration=""))
+        self.duration().choice.set_text("Custom")
+        self.duration().minutes.setValue(75)
+        self.tab.add_button.click()
+        added = [s for s in service_manager.list_services(self.connection)
+                 if s["name"] == "Last Will and Testament"][0]
+        self.assertEqual(added["duration_min"], 75)
+        self.assertEqual(self.tab.table.cell(added["service_id"], "duration"), "75 min")
+
+    def test_custom_without_minutes_is_named(self):
+        self.fill(self.tab, **self.new_service(duration=""))
+        self.duration().choice.set_text("Custom")
+        self.tab.add_button.click()
+        self.warned("You chose Custom for the duration. Please enter the duration in "
+                    "whole minutes")
+        self.ask.assert_not_called()
+        self.assertEqual(self.service_count(), len(database.DEFAULT_SERVICES))
+
+    def test_editing_keeps_a_duration_that_is_not_on_the_list(self):
+        service_manager.update_service(self.connection, self.consultation,
+                                       "Legal Consultation", "Consultation", "1500", "75")
+        self.tab.refresh()
+        self.click_row(self.tab.table, self.consultation)
+        self.assertEqual(self.duration().choice.currentText(), "Custom")
+        self.assertEqual(self.duration().minutes.value(), 75)
+        self.assertFalse(self.tab.form.is_dirty())
+        self.tab.form.set_value("fee", "1600")
+        self.tab.save_button.click()
+        saved = service_manager.get_service(self.connection, self.consultation)
+        self.assertEqual((saved["price_centavos"], saved["duration_min"]), (160000, 75))
+
+    def test_a_usual_duration_is_shown_on_the_list(self):
+        self.click_row(self.tab.table, self.consultation)       # 60 minutes
+        self.assertEqual(self.duration().choice.currentText(), "60 minutes")
+        self.assertTrue(self.duration().minutes.isHidden())
+
+    def test_adding_saves_at_once_then_clears_the_form(self):
+        self.app.clock = lambda: datetime(2026, 12, 2, 9, 15, 30)
+        self.fill(self.tab, **self.new_service())
+        self.tab.add_button.click()
+        self.ask.assert_not_called()                        # an ordinary Add
+        added = [s for s in service_manager.list_services(self.connection)
+                 if s["name"] == "Last Will and Testament"][0]
+        self.assertEqual(added["created_at"], "2026-12-02 09:15:30")
+        self.succeeded("Legal service added successfully.")
+        self.assertEqual(self.tab.form.get(),
+                         {"name": "", "category": "", "fee": "", "duration": ""})
+        self.assertEqual(self.tab.form.title_label.text(), "New Legal Service")
+        self.assertIsNone(self.tab.selected_id)
+        self.assertIsNone(self.tab.table.selected_id())     # not selected automatically
+
+    def test_a_refused_service_shows_no_success_and_keeps_the_form(self):
+        self.fill(self.tab, **self.new_service(name="Legal Consultation"))   # taken
+        self.tab.add_button.click()
+        self.warned()
+        self.ask.assert_not_called()
+        self.info.assert_not_called()
+        self.assertEqual(self.service_count(), len(database.DEFAULT_SERVICES))
+        self.assertEqual(self.tab.form.get(), self.new_service(name="Legal Consultation"))
+
+    def test_saving_changes_still_asks_and_says_so_briefly(self):
+        self.click_row(self.tab.table, self.consultation)
+        self.tab.form.set_value("fee", "1800")
+        self.tab.save_button.click()
+        self.ask.assert_called_once()
+        self.assertEqual(self.ask.call_args.kwargs["yes_text"], "Save Changes")
+        self.succeeded("Legal service updated successfully.")
+
+    def test_saving_changes_asks_with_what_changed(self):
+        self.click_row(self.tab.table, self.consultation)
+        self.tab.form.set_value("duration", "90")
+        self.ask.return_value = False                      # Keep Editing
+        self.tab.save_button.click()
+        self.assertEqual(self.ask.call_args.args[1:],
+                         ("Save Changes", "Are you sure you want to save the changes?"))
+        self.info.assert_not_called()
+        self.assertEqual(service_manager.get_service(self.connection, self.consultation)
+                         ["duration_min"], 60)
+        self.assertEqual(self.tab.selected_id, self.consultation)
+        self.assertEqual(self.tab.form.value("duration"), "90")
+
+    def test_deactivating_and_activating_ask_first(self):
+        before = service_manager.get_service(self.connection, self.consultation)
+        self.click_row(self.tab.table, self.consultation)
+        self.ask.return_value = False
+        self.tab.deactivate_button.click()
+        parent, title, message = self.ask.call_args.args
+        self.assertEqual(title, "Deactivate legal service")
+        self.assertEqual(self.ask.call_args.kwargs["yes_text"], "Deactivate")
+        self.assertTrue(self.ask.call_args.kwargs["warning"])
+        self.assertEqual(service_manager.get_service(self.connection, self.consultation)
+                         ["status"], "Active")
+        self.info.assert_not_called()
+
+        self.ask.return_value = True
+        self.tab.deactivate_button.click()
+        self.assertEqual(self.last_success(), "Legal service deactivated successfully.")
+        self.tab.activate_button.click()
+        self.assertEqual(self.ask.call_args.args[1], "Activate legal service")
+        self.assertEqual(self.last_success(), "Legal service activated successfully.")
+        after = service_manager.get_service(self.connection, self.consultation)
+        self.assertEqual(after["status"], "Active")
+        self.assertEqual(after["created_at"], before["created_at"])   # never changed
+
+    def test_a_status_change_that_does_not_apply_is_refused_before_asking(self):
+        self.click_row(self.tab.table, self.consultation)
+        self.tab.change_status(activate=True)              # already Active
+        self.warned()
+        self.ask.assert_not_called()
+        self.info.assert_not_called()
+
+    def test_choosing_another_service_with_unsaved_changes_asks_first(self):
+        court = self.services["Court Appearance"]
+        self.click_row(self.tab.table, self.consultation)
+        self.tab.form.set_value("fee", "9999")
+        self.ask.return_value = False                      # Keep Editing
+        self.click_row(self.tab.table, court)
+        self.assertEqual(self.ask.call_args.kwargs["yes_text"], "Discard Changes")
+        self.assertEqual(self.tab.selected_id, self.consultation)
+        self.assertEqual(self.tab.form.value("fee"), "9999")
+        self.ask.return_value = True
+        self.click_row(self.tab.table, court)
+        self.assertEqual(self.tab.selected_id, court)
+
+    def test_changing_only_the_duration_counts_as_a_change(self):
+        self.click_row(self.tab.table, self.consultation)
+        self.duration().choice.set_text("Custom")
+        self.duration().minutes.setValue(70)
+        self.assertTrue(self.tab.form.is_dirty())
+        self.assertEqual(self.tab.form.changed_captions(), ["Duration"])
+
+    def test_cancel_edit_without_changes_asks_nothing(self):
+        self.click_row(self.tab.table, self.consultation)
+        self.tab.clear_button.click()
+        self.ask.assert_not_called()
+        self.assertIsNone(self.tab.selected_id)
+
+
+    def test_the_edit_question_is_the_same_short_one(self):
+        self.click_row(self.tab.table, self.consultation)
+        self.tab.form.set_value("fee", "1800")
+        self.tab.save_button.click()
+        self.assertEqual(self.ask.call_args.args[1:],
+                         ("Save Changes", "Are you sure you want to save the changes?"))
+        self.assertEqual((self.ask.call_args.kwargs["yes_text"],
+                          self.ask.call_args.kwargs["no_text"]),
+                         ("Save Changes", "Keep Editing"))
+        self.assertEqual(service_manager.get_service(self.connection, self.consultation)
+                         ["price_centavos"], 180000)
+        self.assertEqual(self.tab.selected_id, self.consultation)    # still in Edit mode
+        self.succeeded("Legal service updated successfully.")
+
+    def test_activation_questions_name_only_the_service(self):
+        self.click_row(self.tab.table, self.consultation)
+        self.tab.deactivate_button.click()
+        message = self.ask.call_args.args[2]
+        self.assertTrue(message.startswith("Deactivate Legal Consultation?"))
+        self.assertNotIn("₱", message)
+        self.tab.activate_button.click()
+        self.assertEqual(self.ask.call_args.args[2], "Activate Legal Consultation?")
 
 
 class AppointmentsTabTests(ManagementTabTestCase):
@@ -1354,12 +1952,16 @@ class AppointmentsTabTests(ManagementTabTestCase):
         self.assertEqual((booked["appointment_reference"], booked["status"],
                           booked["start_time"], booked["end_time"], booked["fee_centavos"]),
                          ("APT-20261202-0001", "Pending", "09:00", "10:00", 150000))
-        self.info.assert_called_once()
-        self.assertEqual(self.info.call_args.args[1], "Appointment booked")
+        self.ask.assert_not_called()                        # an ordinary booking
+        self.succeeded("Appointment booked successfully.")
         self.assertEqual(self.app.status_label.text(), "Appointment APT-20261202-0001 booked.")
         self.assertEqual(self.tab.form.value("legal_matter"), "")      # form cleared
-        self.assertEqual(self.tab.selected_id, booked["appointment_id"])
-        self.assertEqual(self.tab.details_title.text(), "APT-20261202-0001")
+        self.assertFalse(self.tab.form.is_dirty())                      # a fresh New form
+        # Listed, but not selected or highlighted.
+        self.assertEqual(self.tab.table.row_ids(), [booked["appointment_id"]])
+        self.assertIsNone(self.tab.selected_id)
+        self.assertIsNone(self.tab.table.selected_id())
+        self.assertEqual(self.tab.details_title.text(), self.tab.NO_SELECTION_TITLE)
 
     def test_new_appointment_is_listed_even_during_a_search(self):
         self.tab.search_entry.setText("nobody")
@@ -1409,16 +2011,11 @@ class AppointmentsTabTests(ManagementTabTestCase):
         self.assertNotIn("Create Appointment", texts)
         self.assertEqual(self.tab.book_button.property("kind"), "primary")
 
-    def test_booking_confirmation_says_what_was_booked(self):
+    def test_the_booking_message_is_short(self):
         self.book_with_form(legal_matter="Preparation of Affidavit")
-        parent, title, message = self.info.call_args.args
-        self.assertEqual(title, "Appointment booked")
-        for line in ("Appointment APT-20261202-0001 has been booked successfully.",
-                     "Client: Ana Cruz", "Legal service: Legal Consultation",
-                     "Legal matter: Preparation of Affidavit", "Date: 2026-12-03",
-                     "Time: 09:00 – 10:00", "Fee: ₱1,500.00", "Status: Pending"):
-            self.assertIn(line, message)
-        self.assertEqual(self.tab.table.row_ids(), [self.tab.selected_id])   # listed
+        self.succeeded("Appointment booked successfully.")
+        self.assertEqual(len(self.tab.table.row_ids()), 1)                  # listed,
+        self.assertIsNone(self.tab.table.selected_id())                     # not selected
 
     def test_invalid_booking_shows_the_managers_message_and_saves_nothing(self):
         cases = {"outside office hours": {"start_time": "16:30"},
@@ -1620,6 +2217,7 @@ class AppointmentsTabTests(ManagementTabTestCase):
                          {"client": "Ana Cruz", "service": "Legal Consultation",
                           "when": "2026-12-03, 09:00 – 10:00",
                           "matter": "Land title concern", "adverse": "Pedro",
+                          "booked": "2026-12-01 07:00",        # when it was booked
                           "fee": "₱1,500.00", "paid": "₱500.00", "balance": "₱1,000.00",
                           "payment": "Partially Paid", "conflict": "Clear"})
         self.assertEqual((self.tab.new_date_entry.text(), self.tab.new_time_entry.text()),
@@ -1671,8 +2269,10 @@ class AppointmentsTabTests(ManagementTabTestCase):
         self.click_row(self.tab.table, first)
         self.tab.confirm_button.click()
         self.assertEqual(self.status_of(first), "Confirmed")
-        self.assertEqual(self.ask.call_args.args[1], "Record a payment?")
-        self.assertIn("Balance: ₱1,500.00", self.ask.call_args.args[2])
+        self.assertEqual(self.ask.call_args.args[1:], (
+            "Record a payment?",
+            "Appointment confirmed successfully.\n\nDo you want to record a payment now?"))
+        self.info.assert_not_called()                     # no second success dialog
         # Transaction Management opens with the appointment chosen; nothing is paid yet.
         self.assertEqual(self.app.active_page, "transactions")
         transactions = self.app.pages["transactions"]
@@ -1684,7 +2284,7 @@ class AppointmentsTabTests(ManagementTabTestCase):
     def test_confirm_without_paying_now(self):
         first = self.book_existing(self.ana, "2026-12-03", "09:00")
         self.click_row(self.tab.table, first)
-        self.ask.return_value = False
+        self.ask.side_effect = [True, False]      # confirm it; no payment now
         self.tab.confirm_button.click()
         self.assertEqual(self.status_of(first), "Confirmed")
         self.assertEqual(self.app.active_page, "appointments")
@@ -1697,8 +2297,10 @@ class AppointmentsTabTests(ManagementTabTestCase):
         self.tab.refresh()
         self.click_row(self.tab.table, first)
         self.tab.confirm_button.click()
-        self.ask.assert_not_called()
-        self.assertEqual(self.info.call_args.args[1], "Appointment confirmed")
+        # Only the question about confirming; no payment is offered.
+        self.ask.assert_called_once()
+        self.assertEqual(self.ask.call_args.args[1], "Confirm appointment")
+        self.succeeded("Appointment confirmed successfully.")
 
     def test_complete_asks_first(self):
         first = self.book_existing(self.ana, "2026-12-03", "09:00")
@@ -1834,8 +2436,10 @@ class AppointmentsTabTests(ManagementTabTestCase):
 
         with mock.patch.object(appointment_manager, "find_conflicts", first_call_sees_nothing):
             self.book_with_form(adverse_party="Pedro Santos")
+        # No question was asked (no conflict was seen then); the save is refused.
         self.ask.assert_not_called()
         self.warned("conflict of interest")
+        self.info.assert_not_called()
         self.assertEqual(self.appointment_count(), 0)
 
     def test_payment_column_matches_each_appointment(self):
@@ -1862,6 +2466,217 @@ class AppointmentsTabTests(ManagementTabTestCase):
             self.tab.refresh()
         self.error.assert_called_once()
 
+    # --- Confirmations, final statuses and the booking time ---------------------------
+
+    def test_an_ordinary_booking_asks_no_question(self):
+        self.ask.return_value = False                 # would stop it, if anything asked
+        self.book_with_form()
+        self.ask.assert_not_called()
+        self.assertEqual(self.appointment_count(), 1)
+        booked = appointment_manager.list_appointments(self.connection)[0]
+        self.assertEqual(booked["created_at"], "2026-12-02 08:00:00")   # the clock
+        self.assertEqual(booked["appointment_date"], "2026-12-03")      # kept apart
+
+    def test_a_refused_booking_shows_no_success_and_keeps_the_form(self):
+        self.book_existing(self.ben, "2026-12-03", "09:30")         # the slot is taken
+        self.book_with_form()
+        self.warned()
+        self.ask.assert_not_called()
+        self.info.assert_not_called()
+        self.assertEqual(self.appointment_count(), 1)
+        self.assertEqual(self.tab.form.get(), self.booking())
+
+    def test_a_possible_conflict_is_the_only_question(self):
+        self.book_with_form(client=self.label_of(self.ben), adverse_party="Ana Cruz")
+        self.ask.assert_called_once()
+        message = self.ask.call_args.args[2]
+        self.assertIn("\"Ana Cruz\" is a client", message)  # the reason is kept
+        self.assertNotIn("Legal Consultation", message)        # no booking summary
+        self.assertNotIn("2026-12-03", message)
+        self.assertEqual((self.ask.call_args.kwargs["yes_text"],
+                          self.ask.call_args.kwargs["no_text"]),
+                         ("Book Anyway", "Go Back"))
+        self.succeeded("Appointment booked successfully.")
+
+    def test_scheduling_problems_are_refused_before_asking(self):
+        self.book_existing(self.ben, "2026-12-03", "08:30")
+        self.now = datetime(2026, 12, 2, 10, 0)
+        cases = {"taken time slot": {},
+                 "outside office hours": {"start_time": "16:30"},
+                 "time already passed": {"date": "2026-12-02", "start_time": "09:00"}}
+        for label, changes in cases.items():
+            with self.subTest(label):
+                self.warning.reset_mock()
+                self.book_with_form(**changes)
+                self.warned()
+                self.ask.assert_not_called()
+        self.assertEqual(self.appointment_count(), 1)
+
+    def test_the_booking_time_is_kept_through_every_change(self):
+        first = self.book_existing(self.ana, "2026-12-03", "09:00")
+        self.click_row(self.tab.table, first)
+        self.assertEqual(self.detail("booked"), "2026-12-01 07:00")
+        self.tab.new_date_entry.setText("2026-12-05")
+        self.tab.new_time_entry.setText("14:00")
+        self.tab.reschedule_button.click()
+        self.ask.side_effect = [True, False]                  # confirm; no payment now
+        self.tab.confirm_button.click()
+        saved = appointment_manager.get_appointment(self.connection, first)
+        self.assertEqual((saved["status"], saved["appointment_date"], saved["created_at"]),
+                         ("Confirmed", "2026-12-05", "2026-12-01 07:00:00"))
+        self.assertEqual(self.detail("booked"), "2026-12-01 07:00")
+
+    def test_an_older_appointment_without_a_booking_time_says_so(self):
+        first = self.book_existing(self.ana, "2026-12-03", "09:00")
+        with database.write_transaction(self.connection):
+            self.connection.execute("UPDATE appointments SET created_at = NULL "
+                                    "WHERE appointment_id = ?", (first,))
+        self.tab.refresh()
+        self.click_row(self.tab.table, first)
+        self.assertEqual(self.detail("booked"), gui_qt.NOT_RECORDED_TIME)
+
+    def test_confirming_asks_first_and_records_no_payment(self):
+        first = self.book_existing(self.ana, "2026-12-03", "09:00")
+        self.click_row(self.tab.table, first)
+        self.ask.return_value = False
+        self.tab.confirm_button.click()
+        self.assertEqual(self.ask.call_args.kwargs["yes_text"], "Confirm Appointment")
+        self.assertIn("does not record a payment", self.ask.call_args.args[2])
+        self.assertEqual(self.status_of(first), "Pending")
+        self.ask.return_value = True
+        self.ask.side_effect = [True, False]
+        self.tab.confirm_button.click()
+        self.assertEqual(self.status_of(first), "Confirmed")
+        self.assertEqual(transaction_manager.list_payments(self.connection), [])
+
+    def test_completing_asks_with_a_clear_button(self):
+        first = self.book_existing(self.ana, "2026-12-03", "09:00")
+        appointment_manager.confirm_appointment(self.connection, first)
+        self.tab.refresh()
+        self.click_row(self.tab.table, first)
+        self.tab.complete_button.click()
+        self.assertEqual(self.ask.call_args.kwargs["yes_text"], "Mark as Completed")
+        self.succeeded("Appointment completed successfully.")
+
+    def test_cancelling_frees_the_slot_and_keeps_the_record(self):
+        first = self.book_existing(self.ana, "2026-12-03", "09:00")
+        self.click_row(self.tab.table, first)
+        self.tab.cancel_button.click()
+        kwargs = self.ask.call_args.kwargs
+        self.assertEqual((kwargs["yes_text"], kwargs["no_text"]),
+                         ("Cancel Appointment", "Keep Appointment"))
+        self.assertTrue(kwargs["destructive"])
+        self.assertIn("Its time slot will be freed", self.ask.call_args.args[2])
+        self.succeeded("Appointment cancelled successfully.")
+        self.assertEqual(self.status_of(first), "Cancelled")
+        self.book_with_form(client=self.label_of(self.ben))   # the same time slot
+        self.assertEqual(self.appointment_count(), 2)
+        self.assertEqual(self.status_of(first), "Cancelled")   # still on record
+
+    def test_a_paid_appointment_is_refused_before_asking(self):
+        first = self.book_existing(self.ana, "2026-12-03", "09:00")
+        transaction_manager.record_payment(self.connection, first, "100", "Cash", now=NOW)
+        self.tab.refresh()
+        self.click_row(self.tab.table, first)
+        self.tab.cancel()
+        self.warned()
+        self.ask.assert_not_called()
+
+    def test_rescheduling_asks_with_the_old_and_new_times(self):
+        first = self.book_existing(self.ana, "2026-12-03", "09:00")
+        self.click_row(self.tab.table, first)
+        self.tab.new_date_entry.setText("2026-12-05")
+        self.tab.new_time_entry.setText("14:00")
+        self.ask.return_value = False
+        self.tab.reschedule_button.click()
+        message = self.ask.call_args.args[2]
+        self.assertIn("From: 2026-12-03, 09:00 – 10:00", message)
+        self.assertIn("To: 2026-12-05, 14:00 – 15:00", message)
+        self.assertEqual(self.ask.call_args.kwargs["yes_text"], "Reschedule")
+        self.assertEqual(appointment_manager.get_appointment(self.connection, first)
+                         ["appointment_date"], "2026-12-03")         # declined: unchanged
+        self.info.assert_not_called()
+        self.ask.return_value = True
+        self.tab.reschedule_button.click()
+        self.succeeded("Appointment rescheduled successfully.")
+
+    def test_rescheduling_into_a_taken_slot_is_refused_before_asking(self):
+        first = self.book_existing(self.ana, "2026-12-03", "09:00")
+        self.book_existing(self.ben, "2026-12-05", "14:00")
+        self.click_row(self.tab.table, first)
+        self.tab.new_date_entry.setText("2026-12-05")
+        self.tab.new_time_entry.setText("14:30")
+        self.tab.reschedule_button.click()
+        self.warned()
+        self.ask.assert_not_called()
+
+    def test_a_cancelled_appointment_cannot_be_rescheduled_or_changed(self):
+        first = self.book_existing(self.ana, "2026-12-03", "09:00")
+        appointment_manager.cancel_appointment(self.connection, first)
+        self.tab.refresh()
+        self.click_row(self.tab.table, first)
+        for action in (self.tab.reschedule, self.tab.confirm, self.tab.complete,
+                       self.tab.cancel):
+            with self.subTest(action.__name__):
+                self.warning.reset_mock()
+                self.tab.new_date_entry.setText("2026-12-05")
+                self.tab.new_time_entry.setText("14:00")
+                action()
+                self.warned()
+        self.ask.assert_not_called()
+        saved = appointment_manager.get_appointment(self.connection, first)
+        self.assertEqual((saved["status"], saved["appointment_date"]),
+                         ("Cancelled", "2026-12-03"))
+
+    def test_clear_asks_only_when_something_was_typed(self):
+        self.tab.clear_button.click()
+        self.ask.assert_not_called()
+        self.fill(self.tab, **self.booking())
+        self.ask.return_value = False                         # Keep Editing
+        self.tab.clear_button.click()
+        self.assertIn("the New Appointment form", self.ask.call_args.args[2])
+        self.assertEqual(self.tab.form.get(), self.booking())
+        self.ask.return_value = True
+        self.tab.clear_button.click()
+        self.assertEqual(self.tab.form.value("legal_matter"), "")
+        self.assertFalse(self.tab.form.is_dirty())
+
+    def test_a_new_day_is_not_counted_as_typing(self):
+        self.now = datetime(2026, 12, 3, 8, 0)
+        self.tab.refresh()
+        self.assertFalse(self.tab.form.is_dirty())
+        self.assertEqual(self.app.unsaved_forms(), [])
+
+
+    def test_status_questions_name_only_the_reference(self):
+        first = self.book_existing(self.ana, "2026-12-03", "09:00")
+        self.click_row(self.tab.table, first)
+        self.ask.return_value = False
+        questions = {}
+        for name, button in (("confirm", self.tab.confirm_button),
+                             ("cancel", self.tab.cancel_button)):
+            button.click()
+            questions[name] = self.ask.call_args.args[2]
+        self.assertEqual(questions["confirm"], "Confirm appointment APT-20261201-0001?"
+                         "\n\nConfirming does not record a payment.")
+        self.assertTrue(questions["cancel"].startswith(
+            "Cancel appointment APT-20261201-0001?\n\nIts time slot will be freed"))
+        for message in questions.values():
+            self.assertNotIn("Ana Cruz", message)
+            self.assertNotIn("09:00", message)
+        self.assertEqual(self.status_of(first), "Pending")              # nothing changed
+        self.info.assert_not_called()
+
+    def test_the_reschedule_question_keeps_the_times_only(self):
+        first = self.book_existing(self.ana, "2026-12-03", "09:00")
+        self.click_row(self.tab.table, first)
+        self.tab.new_date_entry.setText("2026-12-05")
+        self.tab.new_time_entry.setText("14:00")
+        self.tab.reschedule_button.click()
+        self.assertEqual(self.ask.call_args.args[2],
+                         "Reschedule appointment APT-20261201-0001?\n\n"
+                         "From: 2026-12-03, 09:00 – 10:00\nTo: 2026-12-05, 14:00 – 15:00")
+
 
 class NotarialRegisterTabTests(ManagementTabTestCase):
     """The app's clock is NOW (2 December 2026, 08:00), so entries may be
@@ -1873,8 +2688,10 @@ class NotarialRegisterTabTests(ManagementTabTestCase):
         self.open_tab(self.tab)
 
     def entry(self, **changes):
+        # The entry date and time are what the app's clock (NOW) gives when the
+        # entry is started; filling them in here only repeats them.
         values = {"book_no": "XII", "series": "2026", "page_no": "3", "doc_no": "1",
-                  "entry_date": "2026-12-01", "entry_time": "14:30",
+                  "entry_date": "2026-12-02", "entry_time": "08:00",
                   "notarial_act": "Acknowledgment", "document_title": "Deed of Sale",
                   "principal_names": "Ana Cruz", "principal_addresses": "12 Mabini St., Manila",
                   "competent_evidence": "Passport P1234567", "witnesses": "",
@@ -1920,8 +2737,11 @@ class NotarialRegisterTabTests(ManagementTabTestCase):
             self.assertFalse(name.startswith(("update", "delete", "edit")), name)
 
     def test_form_fields_and_drop_down_lists(self):
+        # Exactly these two acts, in this order (written out on purpose).
         self.assertEqual(self.tab.form.fields["notarial_act"].values(),
-                         list(database.NOTARIAL_ACTS))
+                         ["Acknowledgment", "Jurat"])
+        self.assertEqual(self.tab.form.fields["notarial_act"].values(),
+                         list(database.NOTARIAL_ACT_CHOICES))
         self.assertEqual(self.tab.form.fields["appointment"].values(), ["None"])
         self.assertEqual(self.tab.form.value("appointment"), "None")
         self.assertNotIn("appointment_search", self.tab.form.get())
@@ -1949,15 +2769,19 @@ class NotarialRegisterTabTests(ManagementTabTestCase):
         entries = notarial_register_manager.list_entries(self.connection)
         self.assertEqual(len(entries), 1)
         self.assertEqual((entries[0]["doc_no"], entries[0]["fee_centavos"]), (1, 50000))
-        self.assertEqual(self.info.call_args.args[1], "Register entry saved")
-        # Ready for the next entry: Book No. and Series kept, the rest cleared.
+        self.succeeded("Notarial register entry saved successfully.")
+        # Ready for the next entry: Book No. and Series kept, the rest cleared
+        # (the date and time too: the next entry gets its own).
         self.assertEqual(self.tab.form.get(),
                          {**{key: "" for key in self.entry()}, "book_no": "XII",
                           "series": "2026", "notarial_act": "", "fee_basis": "",
                           "appointment": "None"})
-        self.assertEqual(self.tab.selected_id, entries[0]["entry_id"])
-        self.assertIn("Permanent entry: it cannot be edited or deleted.",
-                      self.tab.details_text())
+        self.assertFalse(self.tab.form.is_dirty())
+        # Listed, but not selected or highlighted.
+        self.assertEqual(self.tab.table.row_ids(), [entries[0]["entry_id"]])
+        self.assertIsNone(self.tab.selected_id)
+        self.assertIsNone(self.tab.table.selected_id())
+        self.assertEqual(self.tab.details_text(), self.tab.NO_SELECTION_TEXT)
 
     def test_declining_the_permanent_warning_saves_nothing(self):
         self.ask.return_value = False
@@ -1980,10 +2804,11 @@ class NotarialRegisterTabTests(ManagementTabTestCase):
 
     def test_retainer_entry_is_saved_and_shown(self):
         self.save(fee_basis="Retainer", fee="250")
-        self.assertIn("Notarial fee: ₱250 (Retainer)", self.ask.call_args.args[2])
+        self.assertNotIn("₱250.00", self.ask.call_args.args[2])      # not repeated
         entry = notarial_register_manager.list_entries(self.connection)[0]
         self.assertEqual((entry["fee_basis"], entry["fee_centavos"]), ("Retainer", 25000))
-        self.assertIn("Fee: ₱250.00 (Retainer)", self.info.call_args.args[2])
+        self.succeeded("Notarial register entry saved successfully.")
+        self.click_row(self.tab.table, entry["entry_id"])       # one click shows it
         self.assertIn("Fee basis\tRetainer", self.tab.details_text())
 
     def test_fee_basis_must_be_chosen_before_asking(self):
@@ -1996,7 +2821,7 @@ class NotarialRegisterTabTests(ManagementTabTestCase):
 
     def test_blank_required_fields_are_named_before_the_permanent_warning(self):
         cases = {"book_no": "Book No. is required.", "doc_no": "Doc. No. is required.",
-                 "entry_time": "Entry time is required.",
+                 "entry_time": "Entry date and time are filled in automatically",
                  "document_title": "Document title is required.",
                  "fee": "Notarial fee is required.", "place": "Place is required."}
         for key, text in cases.items():
@@ -2016,16 +2841,296 @@ class NotarialRegisterTabTests(ManagementTabTestCase):
             self.click_row(self.tab.table, entry["entry_id"])
         self.assertIn("Fee basis\t" + self.tab.NOT_RECORDED, self.tab.details_text())
 
-    def test_other_act_requires_remarks(self):
-        self.assertEqual(self.tab.form.labels["remarks"].text(), "Remarks")
-        self.tab.form.set_value("notarial_act", "Other")
-        self.assertEqual(self.tab.form.labels["remarks"].text(), "Remarks *")
-        self.assertEqual(self.tab.form.hints["remarks"].text(),
-                         "Required for 'Other': name the act")
-        self.save(notarial_act="Other", remarks="")
-        self.warned("Remarks are required for the act 'Other'.")
+    def test_retired_acts_cannot_be_chosen_and_remarks_stay_optional(self):
+        for act in ("Oath / Affirmation", "Signature Witnessing", "Copy Certification",
+                    "Other"):
+            with self.subTest(act):
+                self.tab.form.set_value("notarial_act", act)
+                self.assertEqual(self.tab.form.value("notarial_act"), "")   # not listed
+                self.assertEqual(self.tab.form.labels["remarks"].text(), "Remarks")
+                self.assertEqual(self.tab.form.hints["remarks"].text(), "Optional")
+        self.save(notarial_act="Jurat", remarks="")       # no remarks needed
+        self.warning.assert_not_called()
+        self.assertEqual(self.entry_count(), 1)
+
+    def test_older_entries_with_retired_acts_are_listed_as_saved(self):
+        # Saved by an earlier version (straight into the table).
+        with database.write_transaction(self.connection):
+            old_id = self.connection.execute(
+                "INSERT INTO notarial_register (book_no, page_no, doc_no, series_year, "
+                "entry_date, entry_time, notarial_act, document_title, principal_names, "
+                "principal_addresses, personally_known, fee_centavos, fee_basis, place) "
+                "VALUES ('IX', 2, 5, 2025, '2025-06-10', '09:15', 'Oath / Affirmation', "
+                "'Old oath', 'Lito Santos', 'Davao City', 1, 25000, 'Regular', 'Mati City')"
+            ).lastrowid
+        before = tuple(self.connection.execute(
+            "SELECT * FROM notarial_register WHERE entry_id = ?", (old_id,)).fetchone())
+        self.save()                                       # a new entry beside it
+        self.tab.refresh()
+        self.assertEqual(self.tab.table.cell(old_id, "act"), "Oath / Affirmation")
+        self.click_row(self.tab.table, old_id)
+        self.assertIn("Oath / Affirmation", self.tab.details_text())
+        self.assertEqual(tuple(self.connection.execute(
+            "SELECT * FROM notarial_register WHERE entry_id = ?", (old_id,)).fetchone()),
+            before)
+        self.assertEqual(self.entry_count(), 2)
+
+    # --- entry date and time: captured automatically ------------------------------
+
+    def set_clock(self, moment):
+        """Move the app's clock (the computer's local time) to moment."""
+        self.app.clock = lambda: moment
+
+    def type_into(self, key, text):
+        """Type into a field as the user does (key presses)."""
+        field = self.tab.form.fields[key]
+        field.setFocus()
+        QTest.keyClicks(field, text)
+
+    def stamp(self):
+        return self.tab.form.value("entry_date"), self.tab.form.value("entry_time")
+
+    def test_entry_date_and_time_are_read_only_and_blank_until_started(self):
+        for key, caption in (("entry_date", "Entry date *"), ("entry_time", "Time *")):
+            with self.subTest(key):
+                field = self.tab.form.fields[key]
+                self.assertIsInstance(field, QLineEdit)
+                self.assertTrue(field.isReadOnly())
+                self.assertEqual(field.focusPolicy(), Qt.FocusPolicy.NoFocus)
+                self.assertEqual(self.tab.form.labels[key].text(), caption)
+        self.assertEqual(self.tab.form.hints["entry_date"].text(),
+                         "Recorded automatically when you start the entry "
+                         "(YYYY-MM-DD, 24-hour HH:MM)")
+        self.assertEqual(self.stamp(), ("", ""))          # nothing started yet
+        self.tab.refresh()                                # opening the tab starts nothing
+        self.assertEqual(self.stamp(), ("", ""))
+        self.assertFalse(self.tab.form.is_dirty())
+
+    def test_date_and_time_cannot_be_typed(self):
+        self.app.show()
+        process_events()
+        self.type_into("book_no", "XII")                  # starts the entry
+        before = self.stamp()
+        for key in ("entry_date", "entry_time"):
+            field = self.tab.form.fields[key]
+            QTest.keyClicks(field, "1999")
+            QTest.keyClick(field, Qt.Key.Key_Backspace)
+        self.assertEqual(self.stamp(), before)
+
+    def test_starting_an_entry_captures_the_local_date_and_time_once(self):
+        self.app.show()
+        process_events()
+        self.set_clock(datetime(2026, 12, 2, 7, 45, 59))
+        self.type_into("book_no", "X")                    # the first key press starts it
+        self.assertEqual(self.stamp(), ("2026-12-02", "07:45"))   # YYYY-MM-DD, 24-hour HH:MM
+        # Time passes while the form is filled in: the stamp never moves.
+        self.set_clock(datetime(2026, 12, 2, 9, 20))
+        self.type_into("book_no", "II")
+        self.tab.form.set_value("series", "2026")
+        self.tab.form.set_value("notarial_act", "Jurat")
+        self.tab.personally_known_check.setChecked(True)
+        self.tab.form.set_value("document_title", "Affidavit")
+        self.assertEqual(self.stamp(), ("2026-12-02", "07:45"))
+        # Saved exactly as captured, not with the time of saving.
+        values = self.entry()
+        del values["entry_date"], values["entry_time"]
+        self.fill(self.tab, **values)
+        self.set_clock(datetime(2026, 12, 2, 9, 31))
+        self.tab.save_button.click()
+        self.warning.assert_not_called()
+        self.assertIn("Entry date and time: 2026-12-02, 07:45", self.ask.call_args.args[2])
+        saved = notarial_register_manager.list_entries(self.connection)[0]
+        self.assertEqual((saved["entry_date"], saved["entry_time"]), ("2026-12-02", "07:45"))
+        stored = self.connection.execute(
+            "SELECT entry_date, typeof(entry_date), entry_time FROM notarial_register"
+        ).fetchone()
+        self.assertEqual(tuple(stored), ("2026-12-02", "text", "07:45"))
+
+    def test_any_first_detail_starts_the_entry(self):
+        starters = {"page_no": lambda: self.tab.form.set_value("page_no", "4"),
+                    "notarial act": lambda: self.tab.form.set_value("notarial_act", "Jurat"),
+                    "personally known": lambda: self.tab.personally_known_check.setChecked(True),
+                    "fee basis": lambda: self.tab.form.set_value("fee_basis", "Retainer"),
+                    "remarks": lambda: self.tab.form.set_value("remarks", "Copy given")}
+        for minute, (label, start) in enumerate(starters.items()):
+            with self.subTest(label):
+                self.tab.clear_form()
+                self.set_clock(datetime(2026, 12, 2, 8, minute))
+                self.assertEqual(self.stamp(), ("", ""))
+                start()
+                self.assertEqual(self.stamp(), ("2026-12-02", "08:0" + str(minute)))
+
+    def test_next_doc_no_starts_the_entry(self):
+        self.tab.form.set({"book_no": "XII", "series": "2026"})
+        self.tab.clear_form()                              # an empty form again
+        self.tab.form.set({"book_no": "XII", "series": "2026"})
+        self.set_clock(datetime(2026, 12, 2, 8, 3))
+        self.tab._reset_form(keep_book=True)               # as after a save: not started
+        self.assertEqual(self.stamp(), ("", ""))
+        self.tab.next_doc_button.click()
+        self.assertEqual(self.stamp(), ("2026-12-02", "08:03"))
+
+    def test_clear_starts_a_new_entry_with_its_own_time(self):
+        self.set_clock(datetime(2026, 12, 2, 8, 0))
+        self.tab.form.set_value("book_no", "XII")
+        self.assertEqual(self.stamp(), ("2026-12-02", "08:00"))
+        self.tab.clear_button.click()                     # asks; Discard Changes
+        self.assertEqual(self.ask.call_args.kwargs["yes_text"], "Discard Changes")
+        self.assertEqual(self.stamp(), ("", ""))
+        self.set_clock(datetime(2026, 12, 2, 10, 15))
+        self.tab.form.set_value("book_no", "XII")
+        self.assertEqual(self.stamp(), ("2026-12-02", "10:15"))
+
+    def test_keep_editing_keeps_the_entry_and_its_time(self):
+        self.tab.form.set_value("book_no", "XII")
+        before = self.tab.form.get()
+        self.ask.return_value = False                     # Keep Editing
+        self.tab.clear_button.click()
+        self.assertEqual(self.tab.form.get(), before)
+
+    def test_clear_on_an_untouched_form_asks_nothing(self):
+        self.tab.clear_button.click()
+        self.ask.assert_not_called()
+
+    def test_a_declined_or_refused_save_keeps_the_captured_time(self):
+        self.set_clock(datetime(2026, 12, 2, 8, 0))
+        self.ask.return_value = False                     # Go Back
+        values = self.entry()
+        del values["entry_date"], values["entry_time"]
+        self.fill(self.tab, **values)
+        self.tab.save_button.click()
+        self.set_clock(datetime(2026, 12, 2, 11, 0))
+        self.assertEqual(self.stamp(), ("2026-12-02", "08:00"))
+        self.add_existing(doc_no="1")                     # the Doc. No. is taken meanwhile
+        self.ask.return_value = True
+        self.tab.save_button.click()
+        self.warned("Doc. No. 1 is already used")
+        self.assertEqual(self.stamp(), ("2026-12-02", "08:00"))
+        self.tab.form.set_value("doc_no", "2")
+        self.tab.save_button.click()
+        saved = [e for e in notarial_register_manager.list_entries(self.connection)
+                 if e["doc_no"] == 2][0]
+        self.assertEqual((saved["entry_date"], saved["entry_time"]), ("2026-12-02", "08:00"))
+
+    def test_the_next_entry_gets_its_own_time(self):
+        self.set_clock(datetime(2026, 12, 2, 8, 0))
+        values = self.entry()
+        del values["entry_date"], values["entry_time"]
+        self.fill(self.tab, **values)
+        self.tab.save_button.click()
+        self.assertEqual(self.stamp(), ("", ""))          # cleared with the form
+        self.assertFalse(self.tab.form.is_dirty())        # Book and Series kept: clean
+        self.set_clock(datetime(2026, 12, 2, 13, 5))
+        self.tab.form.set_value("page_no", "4")
+        self.assertEqual(self.stamp(), ("2026-12-02", "13:05"))
+
+    def test_blank_entry_date_is_named_before_the_permanent_warning(self):
+        self.save(entry_date="")                          # only possible from code
+        self.warned("Entry date and time are filled in automatically when you start a "
+                    "new entry.")
         self.ask.assert_not_called()
         self.assertEqual(self.entry_count(), 0)
+
+    def test_clear_empties_the_entry_date(self):
+        self.tab.form.set_value("book_no", "XII")
+        self.assertEqual(self.tab.form.value("entry_date"), "2026-12-02")
+        self.tab.clear_button.click()
+        self.assertEqual(self.stamp(), ("", ""))
+
+    # --- Book No. and Doc. No. -------------------------------------------------------
+
+    def test_book_no_hint_asks_for_roman_numerals(self):
+        self.assertEqual(self.tab.form.hints["book_no"].text(),
+                         "Use Roman numerals (e.g., I, II, III).")
+        self.assertIsInstance(self.tab.form.fields["book_no"], QLineEdit)   # not a list
+
+    def test_book_no_must_be_a_roman_numeral_before_asking(self):
+        cases = {"12": "Book No. must be written in Roman numerals, not digits",
+                 "IIII": "Book No. \"IIII\" is not a valid Roman numeral.",
+                 "IC": "Book No. \"IC\" is not a valid Roman numeral.",
+                 "VX": "Book No. \"VX\" is not a valid Roman numeral.",
+                 "xii": "Book No. must be written in capital letters (for example XII"}
+        for book, text in cases.items():
+            with self.subTest(book):
+                self.warning.reset_mock()
+                self.ask.reset_mock()
+                self.save(book_no=book)
+                self.warned(text)
+                self.ask.assert_not_called()               # refused before the question
+                self.assertEqual(self.tab.form.value("book_no"), book)   # kept
+        self.assertEqual(self.entry_count(), 0)
+        self.save(book_no="XIV")
+        self.assertEqual(notarial_register_manager.list_entries(self.connection)[0]["book_no"],
+                         "XIV")
+
+    def test_duplicate_doc_no_is_refused_before_asking(self):
+        self.add_existing(doc_no="1")
+        self.save(doc_no="1")
+        self.warned("Doc. No. 1 is already used in Book XII, Series 2026.")
+        self.ask.assert_not_called()
+        self.assertEqual(self.entry_count(), 1)
+
+    def test_suggested_doc_no_follows_the_book_and_series(self):
+        self.add_existing(book_no="XII", doc_no="7")
+        self.add_existing(book_no="XIII", doc_no="2")
+        self.add_existing(book_no="XII", series="2025", doc_no="4", day="2025-06-01")
+        self.tab.form.set({"book_no": "XII", "series": "2026"})
+        self.tab.next_doc_button.click()
+        self.assertEqual(self.tab.form.value("doc_no"), "8")
+        self.tab.form.set_value("book_no", "XIII")         # another Book: its own numbers
+        self.assertEqual(self.tab.form.value("doc_no"), "3")
+        self.tab.form.set_value("book_no", "XII")
+        self.tab.form.set_value("series", "2025")          # another Series: its own numbers
+        self.assertEqual(self.tab.form.value("doc_no"), "5")
+        self.tab.form.set_value("book_no", "XIIII")        # not valid: no number
+        self.assertEqual(self.tab.form.value("doc_no"), "")
+        self.tab.form.set_value("book_no", "XL")           # a new Book starts at 1
+        self.assertEqual(self.tab.form.value("doc_no"), "1")
+        self.warning.assert_not_called()                   # no warnings while typing
+        self.assertEqual(self.entry_count(), 3)            # nothing saved
+
+    def test_a_typed_doc_no_is_never_replaced(self):
+        self.add_existing(book_no="XII", doc_no="7")
+        self.tab.form.set({"book_no": "XII", "series": "2026"})
+        self.tab.next_doc_button.click()
+        self.tab.form.set_value("doc_no", "20")            # the lawyer's own number
+        self.tab.form.set_value("book_no", "XIII")
+        self.assertEqual(self.tab.form.value("doc_no"), "20")
+
+    def test_doc_no_without_a_suggestion_is_left_alone(self):
+        self.tab.form.set({"book_no": "XII", "series": "2026", "doc_no": "5"})
+        self.tab.form.set_value("series", "2025")
+        self.assertEqual(self.tab.form.value("doc_no"), "5")
+
+    def test_older_entries_with_other_book_numbers_stay_readable(self):
+        with database.write_transaction(self.connection):
+            old_id = self.connection.execute(
+                "INSERT INTO notarial_register (book_no, page_no, doc_no, series_year, "
+                "entry_date, entry_time, notarial_act, document_title, principal_names, "
+                "principal_addresses, personally_known, fee_centavos, fee_basis, place) "
+                "VALUES ('12', 2, 5, 2025, '2025-06-10', '09:15', 'Jurat', "
+                "'Old affidavit', 'Lito Santos', 'Davao City', 1, 25000, 'Regular', "
+                "'Mati City')").lastrowid
+        before = tuple(self.connection.execute(
+            "SELECT * FROM notarial_register WHERE entry_id = ?", (old_id,)).fetchone())
+        self.tab.refresh()
+        self.assertEqual(self.tab.table.cell(old_id, "book_no"), "12")
+        self.click_row(self.tab.table, old_id)
+        self.assertIn("Book No. 12", self.tab.details_text())
+        self.tab.book_filter_entry.setText("12")           # still found by its Book No.
+        self.tab.search()
+        self.assertEqual(self.tab.table.row_ids(), [old_id])
+        self.assertEqual(tuple(self.connection.execute(
+            "SELECT * FROM notarial_register WHERE entry_id = ?", (old_id,)).fetchone()),
+            before)
+
+    def test_appointment_date_still_starts_today_and_greys_out_past_days(self):
+        # The appointment pickers keep their own rule (unchanged).
+        field = self.page.appointments.form.fields["date"]
+        self.assertFalse(field.blank_until_chosen)
+        self.assertEqual(field.minimumDate(), QDate(2026, 12, 2))
+        field.setText("")
+        self.assertEqual(field.text(), "2026-12-02")
 
     def test_identity_personally_known_or_evidence(self):
         self.assertEqual(self.tab.form.labels["competent_evidence"].text(),
@@ -2206,6 +3311,28 @@ class NotarialRegisterTabTests(ManagementTabTestCase):
         self.assertEqual(notarial_register_manager.get_entry(
             self.connection, entry["entry_id"])["fee_centavos"], 30000)
 
+    def test_a_wrong_book_no_is_named_even_when_the_suggested_doc_no_is_blank(self):
+        self.fill(self.tab, **self.entry(doc_no=""))
+        self.tab.next_doc_button.click()                   # Doc. No. follows the Book
+        self.tab.form.set_value("book_no", "12")           # not valid: Doc. No. blank
+        self.assertEqual(self.tab.form.value("doc_no"), "")
+        self.tab.save_button.click()
+        self.warned("Book No. must be written in Roman numerals, not digits")
+        self.ask.assert_not_called()
+        self.assertEqual(self.entry_count(), 0)
+
+
+    def test_the_permanent_question_keeps_only_the_citation_and_time(self):
+        self.save()
+        message = self.ask.call_args.args[2]
+        self.assertTrue(message.startswith(
+            "Doc. No. 1, Page No. 3, Book No. XII, Series of 2026\n"
+            "Entry date and time: 2026-12-02, 08:00\n\n"))
+        self.assertTrue(message.endswith(gui_qt.NotarialRegisterTab.PERMANENT_WARNING))
+        for detail in ("Ana Cruz", "Deed of Sale", "₱"):
+            self.assertNotIn(detail, message)
+        self.succeeded("Notarial register entry saved successfully.")
+
 
 # ---------------------------------------------------------------------------
 # Transaction Management
@@ -2300,22 +3427,23 @@ class TransactionPageTests(AppTestCase):
         self.assertEqual(title, "Record payment")
         self.assertIn("Amount: ₱1,000.50", message)
         self.assertIn("OR number: OR-0001 (assigned automatically)", message)
-        self.assertIn("Balance before this payment: ₱1,500.00", message)
+        self.assertIn("APT-20261201-0001", message)           # which appointment
         self.assertIn("A saved payment cannot be edited or deleted.", message)
+        for detail in ("Ana Cruz", "E-Wallet", "Balance", "first"):   # not repeated
+            self.assertNotIn(detail, message)
         payments = self.payments()
         self.assertEqual(len(payments), 1)
         self.assertEqual((payments[0]["amount_centavos"], payments[0]["payment_method"],
                           payments[0]["receipt_number"]), (100050, "E-Wallet", "OR-0001"))
-        self.assertEqual(self.info.call_args.args[1], "Payment recorded")
-        self.assertIn("Payment recorded successfully", self.info.call_args.args[2])
-        self.assertIn("OR number: OR-0001", self.info.call_args.args[2])
-        self.assertIn("Amount: ₱1,000.50", self.info.call_args.args[2])
-        self.assertIn("Balance: ₱499.50", self.info.call_args.args[2])
+        # One short message; the details are in the summary, history and status bar.
+        self.succeeded("Payment recorded successfully.")
         self.assertEqual(self.summary()["balance"], "₱499.50")
-        self.assertEqual(self.page.form.get(),
-                         {"amount": "", "method": "E-Wallet", "notes": ""})
+        self.assertEqual(payments[0]["payment_date"], "2026-12-02 08:00:00")
+        # The whole form is cleared; the new payment is listed but not selected.
+        self.assertEqual(self.page.form.get(), {"amount": "", "method": "", "notes": ""})
+        self.assertFalse(self.page.form.is_dirty())
         self.assertEqual(self.page.table.column("receipt"), ["OR-0001"])
-        self.assertEqual(self.page.table.selected_id(), payments[0]["transaction_id"])
+        self.assertIsNone(self.page.table.selected_id())
         self.assertIn("Payment OR-0001 of ₱1,000.50 recorded", self.app.status_label.text())
 
     def test_declining_the_confirmation_saves_nothing(self):
@@ -2370,9 +3498,9 @@ class TransactionPageTests(AppTestCase):
         saved = [p for p in self.payments() if p["appointment_id"] == self.first][0]
         self.assertIn("OR number: OR-0002 (assigned automatically)", shown)
         self.assertEqual(saved["receipt_number"], "OR-0002")
-        self.assertIn("OR number: OR-0002", self.info.call_args.args[2])
-        self.assertEqual(self.page.table.selected_id(), saved["transaction_id"])
+        self.assertIn("Payment OR-0002 of ₱250.00 recorded", self.app.status_label.text())
         self.assertEqual(self.page.table.cell(saved["transaction_id"], "receipt"), "OR-0002")
+        self.assertIsNone(self.page.table.selected_id())       # listed, not selected
 
     def test_a_number_taken_before_saving_is_asked_about_again(self):
         # Another payment (for example from a second Schedryn window) takes the
@@ -2395,15 +3523,12 @@ class TransactionPageTests(AppTestCase):
             "OR-0001 was just used by another payment, so nothing was saved yet.\n"
             "This payment will now receive OR-0002."))
         self.assertIn("OR number: OR-0002 (assigned automatically)", second_question)
-        self.assertIn("Balance before this payment: ₱1,400.00", second_question)
+        self.assertIn("Amount: ₱200.00", second_question)
         self.assertEqual({p["receipt_number"]: p["amount_centavos"] for p in self.payments()},
                          {"OR-0001": 10000, "OR-0002": 20000})
         self.warning.assert_not_called()
-        self.info.assert_called_once()
-        self.assertIn("OR number: OR-0002", self.info.call_args.args[2])
-        self.assertIn("Amount: ₱200.00", self.info.call_args.args[2])
-        self.assertEqual(self.page.table.cell(self.page.table.selected_id(), "receipt"),
-                         "OR-0002")
+        self.succeeded("Payment recorded successfully.")
+        self.assertEqual(sorted(self.page.table.column("receipt")), ["OR-0001", "OR-0002"])
         self.assertIn("Payment OR-0002 of ₱200.00 recorded", self.app.status_label.text())
 
     def test_declining_after_the_number_changed_saves_nothing(self):
@@ -2581,7 +3706,7 @@ class TransactionPageTests(AppTestCase):
                 self.warning.reset_mock()
                 self.ask.reset_mock()
                 self.pay(**values)
-                self.ask.assert_called_once()               # refused when saving
+                self.ask.assert_not_called()                # refused before asking
                 self.warned()
                 self.assertEqual(self.page.form.get(), values)
         self.assertEqual(self.payments(), [])
@@ -2608,6 +3733,69 @@ class TransactionPageTests(AppTestCase):
         bottom = button.mapTo(self.app, QPoint(0, button.height())).y()
         self.assertLessEqual(bottom, self.app.height())
         self.assertTrue(button.isVisible())
+
+    # --- Checks before asking, the payment time and unsaved changes -------------------
+
+    def test_problems_are_refused_before_asking(self):
+        self.choose(self.FIRST_LABEL)
+        cases = {"above the balance": {"amount": "1500.01"},
+                 "not an amount": {"amount": "abc"},
+                 "zero": {"amount": "0"}}
+        for label, changes in cases.items():
+            with self.subTest(label):
+                self.warning.reset_mock()
+                self.pay(**changes)
+                self.warned()
+                self.ask.assert_not_called()
+        self.assertEqual(self.payments(), [])
+
+    def test_a_cancelled_appointment_is_refused_before_asking(self):
+        self.choose(self.FIRST_LABEL)
+        appointment_manager.cancel_appointment(self.connection, self.first)
+        self.pay()
+        self.warned()
+        self.ask.assert_not_called()
+        self.assertEqual(self.payments(), [])
+
+    def test_the_payment_time_is_the_clock_when_it_is_saved(self):
+        self.choose(self.FIRST_LABEL)
+        self.page.form.set(self.payment())
+        self.now = datetime(2026, 12, 5, 15, 42, 7)     # time passes while typing
+        self.page.record_button.click()
+        payment = self.payments()[0]
+        self.assertEqual(payment["payment_date"], "2026-12-05 15:42:07")
+        self.assertEqual(self.page.table.cell(payment["transaction_id"], "paid_at"),
+                         "2026-12-05 15:42")
+        self.page.date_filter_entry.setText("2026-12-05")
+        self.page._load_history()
+        self.assertEqual(self.page.table.row_ids(), [payment["transaction_id"]])
+        self.page.date_filter_entry.setText("2026-12-02")
+        self.page._load_history()
+        self.assertEqual(self.page.table.row_ids(), [])
+
+    def test_a_declined_payment_records_nothing_and_keeps_the_form(self):
+        self.choose(self.FIRST_LABEL)
+        self.ask.return_value = False
+        self.pay(notes="first half")
+        self.assertEqual(self.payments(), [])
+        self.assertEqual(self.page.form.get(), self.payment(notes="first half"))
+        self.assertEqual(self.app.status_label.text(),
+                         "Payment not recorded. Nothing was saved.")
+        self.info.assert_not_called()
+
+    def test_clear_asks_only_when_something_was_typed(self):
+        self.choose(self.FIRST_LABEL)
+        self.page.clear_button.click()
+        self.ask.assert_not_called()
+        self.page.form.set(self.payment())
+        self.ask.return_value = False                    # Keep Editing
+        self.page.clear_button.click()
+        self.assertIn("the Record Payment form", self.ask.call_args.args[2])
+        self.assertEqual(self.page.form.get(), self.payment())
+        self.ask.return_value = True                     # Discard Changes
+        self.page.clear_button.click()
+        self.assertEqual(self.page.form.value("amount"), "")
+        self.assertEqual(self.payments(), [])
 
 
 # ---------------------------------------------------------------------------
@@ -2640,6 +3828,62 @@ class ExitTests(AppTestCase):
         self.app.close()
         self.assertFalse(self.app.isVisible())
         self.assertEqual(self.ask.call_count, 2)
+
+    # --- Unsaved changes when leaving ------------------------------------------------
+
+    def type_in_every_form(self):
+        management = self.app.pages["appointments"]
+        management.appointments.form.set_value("adverse_party", "Pedro Santos")
+        management.clients.form.set_value("name", "Carla Lim")
+        management.services.form.set_value("name", "Last Will")
+        management.notarial.form.set_value("document_title", "Affidavit of Loss")
+        self.app.pages["transactions"].form.set_value("notes", "first half")
+
+    def test_unsaved_changes_are_named_before_exiting(self):
+        self.app.show()
+        self.app.pages["appointments"].clients.form.set_value("name", "Carla Lim")
+        self.ask.return_value = False                    # Keep Editing
+        self.app.exit_button.click()
+        parent, title, message = self.ask.call_args.args
+        self.assertEqual(title, "Exit Schedryn")
+        self.assertIn("• the New Client form", message)
+        kwargs = self.ask.call_args.kwargs
+        self.assertEqual((kwargs["yes_text"], kwargs["no_text"]),
+                         ("Discard Changes and Exit", "Keep Editing"))
+        self.assertTrue(kwargs["destructive"])
+        self.assertTrue(self.app.isVisible())
+        self.assertEqual(self.app.pages["appointments"].clients.form.value("name"),
+                         "Carla Lim")
+        self.ask.return_value = True
+        self.app.exit_button.click()
+        self.assertFalse(self.app.isVisible())
+
+    def test_every_form_is_checked(self):
+        self.assertEqual(self.app.unsaved_forms(), [])
+        self.type_in_every_form()
+        self.assertEqual(self.app.unsaved_forms(),
+                         ["the New Appointment form", "the New Client form",
+                          "the New Legal Service form", "the New Register Entry form",
+                          "the Record Payment form"])
+
+    def test_without_changes_the_plain_question_is_asked(self):
+        self.ask.return_value = False
+        self.app.show()
+        self.app.exit_button.click()
+        kwargs = self.ask.call_args.kwargs
+        self.assertEqual((kwargs["yes_text"], kwargs["no_text"]), ("Exit", "Stay"))
+        self.assertFalse(kwargs.get("destructive", False))
+
+    def test_moving_between_pages_keeps_typed_changes_without_asking(self):
+        clients = self.app.pages["appointments"].clients
+        self.app.show_page("appointments")
+        self.app.pages["appointments"].open_tab(clients)
+        clients.form.set_value("name", "Carla Lim")
+        self.app.show_page("transactions")
+        self.app.show_page("appointments")
+        self.ask.assert_not_called()
+        self.assertEqual(clients.form.value("name"), "Carla Lim")
+        self.assertEqual(self.app.unsaved_forms(), ["the New Client form"])
 
 
 class NewDayTests(AppTestCase):

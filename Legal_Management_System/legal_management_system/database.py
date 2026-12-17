@@ -20,6 +20,7 @@ import os
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Union
 
@@ -35,7 +36,12 @@ DEFAULT_DB_PATH = DATA_FOLDER / "schedryn.db"
 # changes after release.
 # 1: the first released schema.
 # 2: notarial_register.fee_basis (Regular or Retainer).
-SCHEMA_VERSION = 2
+# 3: created_at on clients, services and appointments (when each was saved).
+SCHEMA_VERSION = 3
+
+# How a moment is stored (local time of this computer): payment_date and
+# every created_at use it, for example '2026-12-18 14:05:09'.
+TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"
 
 # Seconds to wait for another connection to release its lock before failing.
 BUSY_TIMEOUT_SECONDS = 5.0
@@ -59,12 +65,20 @@ SERVICE_CATEGORIES: tuple[str, ...] = (
 
 PAYMENT_METHODS: tuple[str, ...] = ("Cash", "Check", "Bank Transfer", "E-Wallet")
 
-# 'Other' must stay on this list: the notarial_register table also requires
-# remarks for it (see the CHECK rule there).
+# Every act a notarial_register entry can hold. Its CHECK rule is built from
+# this list, and earlier versions of Schedryn offered all six, so the list is
+# kept whole: entries are permanent, and a database made by an earlier
+# version keeps its rule. 'Other' must stay on this list: the table also
+# requires remarks for it (see the CHECK rule there).
 NOTARIAL_ACTS: tuple[str, ...] = (
     "Acknowledgment", "Jurat", "Oath / Affirmation", "Signature Witnessing",
     "Copy Certification", "Other",
 )
+
+# The acts a NEW entry may record (the Notarial act drop-down list), in the
+# order shown. notarial_register_manager refuses any other act; entries saved
+# earlier with another act on NOTARIAL_ACTS are kept and shown as saved.
+NOTARIAL_ACT_CHOICES: tuple[str, ...] = ("Acknowledgment", "Jurat")
 
 APPOINTMENT_STATUSES: tuple[str, ...] = ("Pending", "Confirmed", "Completed", "Cancelled")
 
@@ -86,6 +100,17 @@ def _sql_in_list(values: tuple[str, ...]) -> str:
 # notarial_register_manager requires a basis for every new entry.
 _FEE_BASIS_COLUMN = (
     f"fee_basis TEXT CHECK (fee_basis IN ({_sql_in_list(NOTARIAL_FEE_BASES)}))")
+
+# The created_at column of clients, services and appointments: when the
+# record was first saved, in TIMESTAMP_FORMAT. Written once by the managers
+# and never changed by an edit, a reschedule or a status change. NULL only
+# for records saved before schema 3, when it was not recorded (the time is
+# not known, so it is never made up). Written once, so that a new database
+# (CREATE TABLE) and an upgraded one (ALTER TABLE, schema 3) get the same rule.
+_CREATED_AT_COLUMN = (
+    "created_at TEXT CHECK (created_at IS NULL "
+    "OR strftime('%Y-%m-%d %H:%M:%S', created_at) IS created_at)")
+_TABLES_WITH_CREATED_AT: tuple[str, ...] = ("clients", "services", "appointments")
 
 
 # ---------------------------------------------------------------------------
@@ -111,7 +136,8 @@ _CREATE_TABLES: tuple[str, ...] = (
                     CHECK (client_type IN ({_sql_in_list(CLIENT_TYPES)})),
         contact     TEXT NOT NULL CHECK (length(trim(contact)) > 0),
         email       TEXT,
-        address     TEXT
+        address     TEXT,
+        {_CREATED_AT_COLUMN}
     )
     """,
     f"""
@@ -126,7 +152,8 @@ _CREATE_TABLES: tuple[str, ...] = (
         duration_min   INTEGER NOT NULL
                        CHECK (typeof(duration_min) = 'integer' AND duration_min > 0),
         status         TEXT NOT NULL DEFAULT 'Active'
-                       CHECK (status IN ('Active', 'Inactive'))
+                       CHECK (status IN ('Active', 'Inactive')),
+        {_CREATED_AT_COLUMN}
     )
     """,
     # fee_centavos and duration_min are SNAPSHOTS copied from the service when
@@ -157,6 +184,8 @@ _CREATE_TABLES: tuple[str, ...] = (
         adverse_party    TEXT,
         conflict_check   TEXT NOT NULL
                          CHECK (conflict_check IN ('Clear', 'Acknowledged')),
+        -- When the appointment was booked (not when it takes place).
+        {_CREATED_AT_COLUMN},
         -- End time = start time + duration, on the same day (no overnight).
         CHECK (end_time IS strftime('%H:%M', start_time,
                                     '+' || duration_min || ' minutes')),
@@ -277,6 +306,8 @@ SCHEMA_STATEMENTS: tuple[str, ...] = _CREATE_TABLES + _CREATE_INDEXES + _CREATE_
 # (ALTER TABLE does not fire the notarial-register triggers: no entry changes.)
 _UPGRADES: dict[int, tuple[str, ...]] = {
     2: ("ALTER TABLE notarial_register ADD COLUMN " + _FEE_BASIS_COLUMN,),
+    3: tuple("ALTER TABLE " + table + " ADD COLUMN " + _CREATED_AT_COLUMN
+             for table in _TABLES_WITH_CREATED_AT),
 }
 
 # The office's starting list of legal services:
@@ -300,6 +331,12 @@ DEFAULT_SERVICES: tuple[tuple[str, str, int, int], ...] = (
 # ---------------------------------------------------------------------------
 # Connections
 # ---------------------------------------------------------------------------
+
+def timestamp(now: datetime | None = None) -> str:
+    """The moment 'now' (default: this computer's local time) as it is stored,
+    in TIMESTAMP_FORMAT."""
+    return (datetime.now() if now is None else now).strftime(TIMESTAMP_FORMAT)
+
 
 def connect(db_path: DbPath | None = None) -> sqlite3.Connection:
     """
@@ -408,10 +445,12 @@ def init_db(db_path: DbPath | None = None) -> None:
                 connection.execute("PRAGMA user_version = " + str(int(SCHEMA_VERSION)))
 
 
-def seed_default_services(connection: sqlite3.Connection) -> int:
+def seed_default_services(connection: sqlite3.Connection,
+                          now: datetime | None = None) -> int:
     """
     Give a NEW database the starting services in DEFAULT_SERVICES, all in one
-    transaction. Returns how many services were added.
+    transaction. Returns how many services were added. Their created_at is
+    'now' (default: the current local time).
 
     Services are never deleted, so a services table with no rows at all means
     the database is new. Once it has any service, nothing is added again: a
@@ -422,7 +461,9 @@ def seed_default_services(connection: sqlite3.Connection) -> int:
     with write_transaction(connection):
         if connection.execute("SELECT 1 FROM services LIMIT 1").fetchone() is not None:
             return 0                     # an existing database: keep the lawyer's list
+        created_at = timestamp(now)
         connection.executemany(
-            "INSERT INTO services (name, category, price_centavos, duration_min) "
-            "VALUES (?, ?, ?, ?)", DEFAULT_SERVICES)
+            "INSERT INTO services (name, category, price_centavos, duration_min, "
+            "created_at) VALUES (?, ?, ?, ?, ?)",
+            [service + (created_at,) for service in DEFAULT_SERVICES])
     return len(DEFAULT_SERVICES)

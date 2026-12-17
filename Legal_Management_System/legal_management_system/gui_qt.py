@@ -16,9 +16,7 @@ Rules (Schedryn.md, sections 1.2 and 2.3):
 - The screens never touch the database directly and never repeat a business
   rule. They pass what the user typed to the manager modules and show what
   comes back; the managers check, clean and save it. database.py is used only
-  for its lists of allowed values (the drop-down lists), and validators.py
-  only to show a typed amount in pesos before the lawyer confirms a payment
-  (the manager checks it again when saving).
+  for its lists of allowed values (the drop-down lists).
 - Actions go through SchedrynApp.run_action(): a ValueError (invalid input or
   a broken rule) is shown as a warning, a database problem (sqlite3.Error) as
   an error. Either way nothing is saved and the form keeps what was typed.
@@ -26,11 +24,40 @@ Rules (Schedryn.md, sections 1.2 and 2.3):
   (SchedrynApp.check_required): a blank one is named in a warning that says
   what to enter, and the cursor is put in it. The managers still check
   everything again when saving.
-- Questions and messages go through ask_yes_no(), show_info(),
-  show_warning() and show_error(), so every dialog looks the same. Each
-  dialog has its own colours (dialog_style_sheet), and main.py gives the
-  program a light palette (apply_light_theme), so the text stays readable
-  when Windows uses dark mode.
+- Questions and messages go through ask_yes_no() (with confirm() and
+  ask_discard_changes() built on it), show_info(), show_warning() and
+  show_error(), so every dialog looks the same. Each dialog has its own
+  colours (dialog_style_sheet), and main.py gives the program a light palette
+  (apply_light_theme), so the text stays readable when Windows uses dark mode.
+- Every action that saves or changes something follows the same order: the
+  required fields are checked, then the manager's check_... function checks
+  the rules without saving, then (except for an ordinary Add) the lawyer
+  confirms (buttons named after the action), then the manager saves
+  (checking everything again), and only then is success shown. Cancelling
+  saves nothing and keeps what was typed.
+- Adding a client or a legal service and booking an appointment are
+  ordinary additions: they are saved as soon as they pass every check, with
+  no question (a possible conflict of interest is still asked about).
+  Questions are kept for what is permanent, financial, a status change, a
+  change to a saved record, or throws typing away: a payment, a notarial
+  entry, Save Changes, Confirm / Complete / Cancel / Reschedule, Activate /
+  Deactivate, discarding unsaved changes and Exit.
+- Success is shown with show_success(): one short sentence ("Client added
+  successfully."), never the record's details, and only after the database
+  has saved it. The status bar names the record (and a payment's OR number);
+  the tables show the rest.
+- Questions are short too. Saving an edited record always asks the same
+  thing (confirm_save_changes: "Are you sure you want to save the changes?",
+  Save Changes / Keep Editing), with no names or changed fields. Other
+  questions name only what is needed to act safely: the appointment's
+  reference (and, to reschedule, the old and new times), the service, the
+  payment's appointment, amount and OR number, and the notarial entry's
+  citation and its date and time.
+- A form remembers what it held when it was last cleared, loaded or saved
+  (Form.mark_clean), so Clear, Cancel Edit, choosing another record and Exit
+  ask before throwing away unsaved typing, and never ask when nothing changed.
+  Moving to another page or tab loses nothing (every page keeps its form),
+  so it does not ask.
 - main.py creates the QApplication, opens the one database connection, passes
   it in and closes it.
 """
@@ -44,14 +71,16 @@ from collections.abc import Callable
 from datetime import date, datetime, time, timedelta
 from typing import Any
 
-from PyQt6.QtCore import QDate, QEvent, QObject, QPointF, QRectF, QSize, Qt, QTimer
+from PyQt6.QtCore import (QDate, QEvent, QObject, QPointF, QRectF, QSize, Qt, QTimer,
+                          pyqtSignal)
 from PyQt6.QtGui import (QCloseEvent, QColor, QFont, QFontDatabase, QFontMetricsF,
-                         QGuiApplication, QIcon, QPainter, QPainterPath, QPalette, QPen,
-                         QPixmap, QTextCharFormat, QTextCursor, QWheelEvent)
+                         QGuiApplication, QIcon, QKeyEvent, QPainter, QPainterPath,
+                         QPalette, QPen, QPixmap, QTextCharFormat, QTextCursor,
+                         QWheelEvent)
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCalendarWidget, QCheckBox,
                              QComboBox, QDateEdit, QFrame, QGridLayout, QHBoxLayout,
                              QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
-                             QScrollArea, QSizePolicy, QStackedWidget, QTableWidget,
+                             QScrollArea, QSizePolicy, QSpinBox, QStackedWidget, QTableWidget,
                              QTableWidgetItem, QTabWidget, QTextEdit, QToolButton,
                              QVBoxLayout, QWidget)
 
@@ -62,7 +91,6 @@ import file_handler
 import notarial_register_manager
 import service_manager
 import transaction_manager
-import validators
 
 # ---------------------------------------------------------------------------
 # Design (Schedryn.md, sections 3.2 to 3.5)
@@ -222,6 +250,10 @@ def style_sheet(family: str) -> str:
     QLineEdit, QComboBox {{ background: {WHITE}; border: 1px solid {BORDER};
         border-radius: 2px; padding: 4px 6px; min-height: 18px; }}
     QLineEdit:focus, QComboBox:focus {{ border-color: {ACCENT}; }}
+    QLineEdit[readOnly="true"] {{ background: {BACKGROUND}; color: {TEXT_DARK}; }}
+    QSpinBox {{ background: {WHITE}; border: 1px solid {BORDER}; border-radius: 2px;
+        padding: 4px 6px; min-height: 18px; }}
+    QSpinBox:focus {{ border-color: {ACCENT}; }}
     QComboBox QAbstractItemView {{ background: {WHITE};
         selection-background-color: {ROW_SELECTED}; selection-color: {TEXT_DARK}; }}
     QCheckBox {{ background: transparent; }}
@@ -270,7 +302,7 @@ def dialog_style_sheet(family: str) -> str:
     used for dialogs shown before the window exists (start-up errors).
     """
     return f"""
-    QMessageBox {{ background: {WHITE}; }}
+    QMessageBox {{ background: {WHITE}; border-top: 3px solid {GOLD}; }}
     QMessageBox QLabel {{ font-family: "{family}"; font-size: 10pt; color: {TEXT_DARK};
         background: transparent; }}
     QMessageBox QPushButton {{ font-family: "{family}"; font-size: 10pt;
@@ -281,6 +313,9 @@ def dialog_style_sheet(family: str) -> str:
     QMessageBox QPushButton:focus {{ border-color: {ACCENT}; }}
     QMessageBox QPushButton:default {{ border: 1px solid {ACCENT}; color: {ACCENT};
         font-weight: bold; }}
+    QMessageBox QPushButton[destructive="true"] {{ border: 1px solid {DANGER};
+        color: {DANGER}; font-weight: bold; }}
+    QMessageBox QPushButton[destructive="true"]:hover {{ background: {DANGER_LIGHT}; }}
     """
 
 
@@ -355,6 +390,16 @@ def format_pesos(centavos: int) -> str:
     return "₱" + amount_text(centavos)
 
 
+# Shown for a record saved before Schedryn recorded when records were made.
+NOT_RECORDED_TIME = "Not recorded (saved before Schedryn kept this)"
+
+
+def format_timestamp(text: str | None) -> str:
+    """A stored moment, to the minute: '2026-12-18 14:05:09' -> '2026-12-18
+    14:05'. None (an older record) -> NOT_RECORDED_TIME; never made up."""
+    return NOT_RECORDED_TIME if not text else text[:16]
+
+
 def matching_choices(choices: list[str], search_text: str) -> list[str]:
     """The choices that contain search_text (letter case ignored), in their
     order; all of them when search_text is blank."""
@@ -367,6 +412,17 @@ def matching_choices(choices: list[str], search_text: str) -> list[str]:
 # ---------------------------------------------------------------------------
 # Dialogs: every question and message goes through these four functions
 # ---------------------------------------------------------------------------
+# The kinds of dialog and what they are for:
+# - confirmation (ask_yes_no / confirm): before saving or changing anything;
+#   the buttons say what they do ("Save Changes" / "Keep Editing"), and the
+#   safe answer is the default, so Enter or Esc never saves by accident;
+# - discarding typed changes (ask_discard_changes): "Discard Changes" or
+#   "Keep Editing";
+# - success and information (show_info): only after the database has saved;
+# - warning (show_warning): invalid input or a broken rule, nothing saved;
+# - error (show_error): a database or start-up problem, nothing saved.
+# Searching, filtering, choosing a record and moving between pages never
+# show a dialog.
 
 def make_message_box(parent: QWidget | None, icon: QMessageBox.Icon, title: str,
                      message: str,
@@ -387,19 +443,76 @@ def make_message_box(parent: QWidget | None, icon: QMessageBox.Icon, title: str,
 
 
 def ask_yes_no(parent: QWidget | None, title: str, message: str,
-               warning: bool = False) -> bool:
-    """A Yes/No question; No is the default answer. True if Yes was chosen."""
+               warning: bool = False, yes_text: str = "Yes", no_text: str = "No",
+               destructive: bool = False) -> bool:
+    """
+    A question with two answers; the second (No) is the default answer, and
+    Esc gives it too. True if the first (Yes) was chosen. yes_text and
+    no_text are the buttons' words: name what each does, for example
+    "Save Changes" and "Keep Editing". destructive: the first answer throws
+    something away or cannot be undone; its button is shown in red.
+    """
     box = make_message_box(parent,
                            QMessageBox.Icon.Warning if warning else QMessageBox.Icon.Question,
                            title, message,
                            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                            default=QMessageBox.StandardButton.No)
+    box.button(QMessageBox.StandardButton.Yes).setText(yes_text)
+    box.button(QMessageBox.StandardButton.No).setText(no_text)
+    if destructive:
+        button = box.button(QMessageBox.StandardButton.Yes)
+        button.setProperty("destructive", "true")
+        # The box's style was applied when it was made: apply it again so the
+        # [destructive="true"] rule (red) is used for this button.
+        button.style().unpolish(button)
+        button.style().polish(button)
     return box.exec() == QMessageBox.StandardButton.Yes
 
 
+def confirm(parent: QWidget | None, title: str, message: str, action_text: str,
+            back_text: str = "Cancel", warning: bool = False,
+            destructive: bool = False) -> bool:
+    """Ask before an action that saves or changes something. action_text names
+    it ("Add Client"); back_text is the answer that changes nothing."""
+    return ask_yes_no(parent, title, message, warning=warning, yes_text=action_text,
+                      no_text=back_text, destructive=destructive)
+
+
+SAVE_CHANGES_TITLE = "Save Changes"
+SAVE_CHANGES_QUESTION = "Are you sure you want to save the changes?"
+
+
+def confirm_save_changes(parent: QWidget | None) -> bool:
+    """The one question before an edited record is saved (no details).
+    True: Save Changes; False: Keep Editing (nothing is saved)."""
+    return confirm(parent, SAVE_CHANGES_TITLE, SAVE_CHANGES_QUESTION, "Save Changes",
+                   "Keep Editing")
+
+
+def ask_discard_changes(parent: QWidget | None, what: str) -> bool:
+    """Typed changes are about to be thrown away (Clear, Cancel Edit,
+    choosing another record). what: where they are ('the New Client form').
+    True if the lawyer chose to discard them."""
+    return ask_yes_no(parent, "Discard unsaved changes?",
+                      "You have changes in " + what + " that have not been saved.\n\n"
+                      "Discard them? What you typed will be lost.",
+                      warning=True, yes_text="Discard Changes", no_text="Keep Editing",
+                      destructive=True)
+
+
 def show_info(parent: QWidget | None, title: str, message: str) -> None:
-    """What was done (for example "Appointment booked")."""
+    """Information for the lawyer (for example "No changes to save")."""
     make_message_box(parent, QMessageBox.Icon.Information, title, message).exec()
+
+
+SUCCESS_TITLE = "Success"
+
+
+def show_success(parent: QWidget | None, message: str) -> None:
+    """A saved action, in one short sentence ("Client added successfully.").
+    Called only after the database has saved it; the record's details are not
+    repeated (the tables and the status bar show them)."""
+    show_info(parent, SUCCESS_TITLE, message)
 
 
 def show_warning(parent: QWidget | None, title: str, message: str) -> None:
@@ -739,6 +852,103 @@ class ChoiceWithOther(QWidget):
         return self.other_entry if self.is_other() else self.choice
 
 
+class MinutesBox(QSpinBox):
+    """A box for a whole number of minutes. The mouse wheel never changes it
+    (it would, by accident, while scrolling a form); 0 is shown blank and
+    means "not entered yet"."""
+
+    # The largest number a QSpinBox can hold.
+    MOST = 2_147_483_647
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setRange(0, self.MOST)
+        self.setSpecialValueText(" ")          # 0: blank (Qt ignores an empty text)
+        self.setSuffix(" minutes")
+        self.setMinimumWidth(FIELD_WIDTH)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        event.ignore()                       # passed on to the form around it
+
+
+class DurationField(QWidget):
+    """
+    A service's duration: a drop-down list of the usual durations (PRESETS)
+    with Custom last. Choosing Custom shows a box under the list for any
+    whole number of minutes; otherwise the box is hidden and not used.
+
+    For a form it behaves like one text box: text() is the number of minutes
+    ('60'; '' when nothing is chosen or Custom has no minutes yet), and
+    setText('75') shows a duration that is not on the list under Custom, so
+    an existing service's duration is never replaced by a preset.
+    """
+
+    PRESETS = (15, 30, 45, 60, 90, 120)
+    CUSTOM = "Custom"
+    changed = pyqtSignal()                   # the duration was changed
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        self.choice = ChoiceBox([self.preset_text(minutes) for minutes in self.PRESETS]
+                                + [self.CUSTOM])
+        self.minutes = MinutesBox()
+        layout.addWidget(self.choice)
+        layout.addWidget(self.minutes)
+        self.choice.currentTextChanged.connect(lambda text: self._choice_changed())
+        self.minutes.valueChanged.connect(lambda value: self.changed.emit())
+        self._show_minutes()
+
+    @staticmethod
+    def preset_text(minutes: int) -> str:
+        return str(minutes) + " minutes"
+
+    def is_custom(self) -> bool:
+        return self.choice.currentText() == self.CUSTOM
+
+    def text(self) -> str:
+        if self.is_custom():
+            return str(self.minutes.value()) if self.minutes.value() > 0 else ""
+        chosen = self.choice.currentText()
+        return chosen.split()[0] if chosen else ""
+
+    def setText(self, text: str) -> None:
+        text = text.strip()
+        number = int(text) if text.isascii() and text.isdigit() else None
+        if number in self.PRESETS:
+            self.choice.set_text(self.preset_text(number))
+            self.minutes.setValue(0)
+        elif number is not None and 0 < number <= MinutesBox.MOST:
+            self.choice.set_text(self.CUSTOM)
+            self.minutes.setValue(number)
+        else:                                # '' (or nothing that can be shown)
+            self.choice.set_text("")
+            self.minutes.setValue(0)
+        self._show_minutes()
+
+    def _choice_changed(self) -> None:
+        self._show_minutes()
+        self.changed.emit()
+
+    def _show_minutes(self) -> None:
+        self.minutes.setHidden(not self.is_custom())
+
+    def missing_message(self) -> str:
+        """What to do when no duration is given (see Form.missing_message)."""
+        if self.is_custom():
+            return ("You chose " + self.CUSTOM + " for the duration. Please enter the "
+                    "duration in whole minutes in the box under the list (for example 75).")
+        return ("Duration is required. Please choose a duration from the list, or choose "
+                + self.CUSTOM + " and enter the number of minutes.")
+
+    def focus_target(self) -> QWidget:
+        """Where the cursor goes when the duration is missing."""
+        return self.minutes if self.is_custom() else self.choice
+
+
 def draw_calendar_icon(painter: QPainter, area: QRectF) -> None:
     """A small calendar in Schedryn's colours (a navy page with gold binding
     tabs, as in the logo) centred in area: the date fields' calendar button."""
@@ -809,14 +1019,26 @@ class DateField(QDateEdit):
 
     For a form it behaves like a text box: text() gives 'YYYY-MM-DD' and
     setText() takes it; setText('') goes back to the earliest allowed date.
+
+    blank_until_chosen=True (it needs an earliest date): the field starts
+    blank and setText('') makes it blank again, so text() is '' until a date
+    is chosen and a required field can be named as missing. The calendar then
+    opens on the current month, and typing a digit starts from today's date,
+    as in a field that has one. (Qt's usual way: the day before the earliest
+    date stands for "blank" and is shown as BLANK_TEXT.)
     """
 
     FORMAT = "yyyy-MM-dd"
     BUTTON_WIDTH = 26        # the calendar button (see style_sheet)
     CALENDAR_WIDTH = 330     # the pop-up calendar
+    BLANK_TEXT = " "         # shown while blank (Qt ignores an empty special text)
 
-    def __init__(self, earliest: date | None = None, parent: QWidget | None = None) -> None:
+    def __init__(self, earliest: date | None = None, parent: QWidget | None = None,
+                 blank_until_chosen: bool = False) -> None:
         super().__init__(parent)
+        if blank_until_chosen and earliest is None:
+            raise ValueError("A date field that starts blank needs an earliest date.")
+        self.blank_until_chosen = blank_until_chosen
         self.setCalendarPopup(True)
         self.setDisplayFormat(self.FORMAT)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -834,18 +1056,29 @@ class DateField(QDateEdit):
         self.setCalendarWidget(calendar)
         if earliest is not None:
             self.set_earliest(earliest)
+        if blank_until_chosen:
+            self.setSpecialValueText(self.BLANK_TEXT)
+            self.setDate(self.minimumDate())             # start blank
+            calendar.installEventFilter(self)            # see eventFilter
 
     def set_earliest(self, day: date) -> None:
         """The first date that can be chosen; an earlier date moves up to it."""
-        self.setMinimumDate(QDate(day.year, day.month, day.day))
+        first = QDate(day.year, day.month, day.day)
+        # A field that may be blank keeps the day before for "blank".
+        self.setMinimumDate(first.addDays(-1) if self.blank_until_chosen else first)
+
+    def is_blank(self) -> bool:
+        """True while a blank_until_chosen field has no date chosen."""
+        return self.blank_until_chosen and self.date() == self.minimumDate()
 
     def text(self) -> str:
-        return self.date().toString(self.FORMAT)
+        return "" if self.is_blank() else self.date().toString(self.FORMAT)
 
     def setText(self, text: str) -> None:
-        """Show a 'YYYY-MM-DD' date ('' = the earliest allowed date). A date
-        that does not exist, or one before the earliest, cannot be shown:
-        the field then keeps (or moves up to) a date that can be chosen."""
+        """Show a 'YYYY-MM-DD' date ('' = blank, or the earliest allowed date
+        when the field cannot be blank). A date that does not exist, or one
+        before the earliest, cannot be shown: the field then keeps (or moves
+        up to) a date that can be chosen."""
         text = text.strip()
         if text == "":
             self.setDate(self.minimumDate())
@@ -853,6 +1086,28 @@ class DateField(QDateEdit):
         day = QDate.fromString(text, self.FORMAT)
         if day.isValid():
             self.setDate(day)
+
+    def _today(self) -> QDate:
+        """Today, or the first date that can be chosen if today is earlier."""
+        first = self.minimumDate().addDays(1) if self.blank_until_chosen else self.minimumDate()
+        return max(QDate.currentDate(), first)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        # A blank field's calendar would open on the "blank" day itself; open
+        # it on the current month instead (nothing is chosen until a click).
+        if (watched is self.calendarWidget() and event.type() == QEvent.Type.Show
+                and self.is_blank()):
+            today = self._today()
+            self.calendarWidget().setCurrentPage(today.year(), today.month())
+        return super().eventFilter(watched, event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        # Typing into a blank field: start from today's date with the year
+        # selected, so the digits are typed over it as in any date field.
+        if self.is_blank() and event.text().isdigit():
+            self.setDate(self._today())
+            self.setSelectedSection(QDateEdit.Section.YearSection)
+        super().keyPressEvent(event)
 
     def wheelEvent(self, event: QWheelEvent) -> None:
         event.ignore()                       # passed on to the form around it
@@ -947,6 +1202,7 @@ class Form:
         self.labels: dict[str, QLabel] = {}
         self.hints: dict[str, QLabel] = {}
         self.values: dict[str, QLabel] = {}      # read-only lines (add_value)
+        self.value_captions: dict[str, QLabel] = {}
         self.captions: dict[str, str] = {}       # field captions, without the *
         self.required: dict[str, bool] = {}      # which fields are marked *
         # Messages for a required field left blank, where the standard one
@@ -954,6 +1210,10 @@ class Form:
         self.required_messages: dict[str, str] = {}
         self._text_keys: list[str] = []          # what get() returns
         self._next_row = 1
+        # Fields the screen fills in itself (not typed), left out of the
+        # unsaved-changes check, e.g. an automatic date and time.
+        self.untracked: set[str] = set()
+        self._clean: dict[str, Any] | None = None   # see mark_clean
 
     def add_entry(self, key: str, caption: str, required: bool = False,
                   hint: str = "") -> QLineEdit:
@@ -976,6 +1236,15 @@ class Form:
         """A drop-down list with an Others choice that opens a text box
         (see ChoiceWithOther); its value is the chosen or typed text."""
         field = ChoiceWithOther(choices, other, caption.lower())
+        field.setMinimumWidth(FIELD_WIDTH)
+        self._place(key, caption, required, field, hint)
+        return field
+
+    def add_duration(self, key: str, caption: str, required: bool = False,
+                     hint: str = "") -> DurationField:
+        """A duration chosen from the usual ones, or Custom minutes (see
+        DurationField); its value is the number of minutes."""
+        field = DurationField()
         field.setMinimumWidth(FIELD_WIDTH)
         self._place(key, caption, required, field, hint)
         return field
@@ -1010,13 +1279,17 @@ class Form:
 
     def add_entry_pair(self, key: str, caption: str, second_key: str, second_caption: str,
                        required: bool = False, hint: str = "",
-                       widths: tuple[int, int] = (90, 70)) -> QHBoxLayout:
+                       widths: tuple[int, int] = (90, 70),
+                       first: QWidget | None = None) -> QHBoxLayout:
         """Two short related fields on one row (for example Book No. / Series).
+        first: a field to use instead of the first text box (for example a
+        DateField); it is read and filled like the text boxes.
         Returns the row's layout, so a button can be added after the fields."""
         row = QWidget()
         layout = QHBoxLayout(row)
         layout.setContentsMargins(0, 0, 0, 0)
-        first, second = QLineEdit(), QLineEdit()
+        first = QLineEdit() if first is None else first
+        second = QLineEdit()
         first.setFixedWidth(widths[0])
         second.setFixedWidth(widths[1])
         second_label = label(second_caption + (" *" if required else ""))
@@ -1042,8 +1315,9 @@ class Form:
 
     def add_value(self, key: str, caption: str) -> QLabel:
         """A read-only line: a grey caption and a value the screen fills in."""
-        self.grid.addWidget(label(caption, "caption"), self._next_row, 0,
-                            Qt.AlignmentFlag.AlignTop)
+        caption_label = label(caption, "caption")
+        self.value_captions[key] = caption_label
+        self.grid.addWidget(caption_label, self._next_row, 0, Qt.AlignmentFlag.AlignTop)
         value = label("", wrap=True)
         value.setMaximumWidth(VALUE_WRAP)
         self.grid.addWidget(value, self._next_row, 1, Qt.AlignmentFlag.AlignTop)
@@ -1114,6 +1388,58 @@ class Form:
     def set_title(self, title: str) -> None:
         self.title_label.setText(title)
 
+    def show_value(self, key: str, text: str) -> None:
+        """Fill a read-only line (add_value), or hide it, caption too, when
+        text is ''."""
+        self.values[key].setText(text)
+        for widget in (self.values[key], self.value_captions[key]):
+            widget.setVisible(bool(text))
+
+    # --- unsaved changes -------------------------------------------------------
+
+    def snapshot(self) -> dict[str, Any]:
+        """What the fields hold now (tick boxes included; untracked left out)."""
+        values: dict[str, Any] = {key: self.value(key) for key in self._text_keys
+                                  if key not in self.untracked}
+        for key, widget in self.fields.items():
+            if isinstance(widget, QCheckBox):
+                values[key] = widget.isChecked()
+        return values
+
+    def mark_clean(self) -> None:
+        """Remember the fields as they are now: nothing to save. Called when
+        the form is cleared, a record is loaded into it, or it was saved."""
+        self._clean = self.snapshot()
+
+    def is_dirty(self) -> bool:
+        """True when a field was changed since mark_clean (unsaved changes)."""
+        return self._clean is not None and self.snapshot() != self._clean
+
+    def changed_captions(self) -> list[str]:
+        """The captions of the fields changed since mark_clean, in form order."""
+        if self._clean is None:
+            return []
+        now = self.snapshot()
+        return [self.captions.get(key, key).split(" (")[0] for key in now
+                if now[key] != self._clean.get(key)]
+
+    def watch(self, callback: Callable[[], Any]) -> None:
+        """Call callback whenever any field of the form changes."""
+        for widget in self.fields.values():
+            if isinstance(widget, QCheckBox):
+                widget.toggled.connect(lambda checked: callback())
+            elif isinstance(widget, QComboBox):
+                widget.currentTextChanged.connect(lambda text: callback())
+            elif isinstance(widget, ChoiceWithOther):
+                widget.choice.currentTextChanged.connect(lambda text: callback())
+                widget.other_entry.textChanged.connect(lambda text: callback())
+            elif isinstance(widget, DurationField):
+                widget.changed.connect(callback)
+            elif isinstance(widget, QDateEdit):
+                widget.dateChanged.connect(lambda day: callback())
+            elif isinstance(widget, QLineEdit):
+                widget.textChanged.connect(lambda text: callback())
+
     def set_hint(self, key: str, text: str) -> None:
         """Change the hint under a field (the field must have been given one)."""
         self.hints[key].setText(text)
@@ -1139,7 +1465,7 @@ class Form:
         if key in self.required_messages:
             return self.required_messages[key]
         widget = self.fields[key]
-        if isinstance(widget, ChoiceWithOther):
+        if isinstance(widget, (ChoiceWithOther, DurationField)):
             return widget.missing_message()
         name = self.captions[key].split(" (")[0]          # "Fee (₱)" -> "Fee"
         if isinstance(widget, QComboBox):
@@ -1149,7 +1475,8 @@ class Form:
     def focus_field(self, key: str) -> None:
         """Put the cursor in a field (scrolled into view if the form scrolls)."""
         widget = self.fields[key]
-        target = widget.focus_target() if isinstance(widget, ChoiceWithOther) else widget
+        target = (widget.focus_target() if isinstance(widget, (ChoiceWithOther, DurationField))
+                  else widget)
         if self.scroll_area is not None:
             self.scroll_area.ensureWidgetVisible(target)
         target.setFocus()
@@ -1366,14 +1693,30 @@ class DashboardPage(Page):
 
 
 class EditableListTab(QFrame):
-    """Shared look of the Clients and Legal Services tabs: a form on the
-    left and a column on the right."""
+    """
+    Shared look and behaviour of the Clients and Legal Services tabs: a form
+    on the left and a column with the table on the right.
+
+    New mode (the form is empty): Add and Clear. Clicking a row once loads
+    that record into the form in Edit mode: Save Changes and Cancel Edit, and
+    Add is greyed out, so the open record cannot be added a second time by
+    mistake. Adding saves after a confirmation, then clears the form back to
+    New mode without selecting the new record. Saving changes asks first and
+    keeps the record selected. Clear, Cancel Edit and clicking another row
+    ask before throwing away unsaved typing (and only then).
+    """
+
+    NOUN = "record"                   # 'client' (in questions and messages)
+    NEW_TITLE = "New Record"          # the form's title in New mode
 
     def __init__(self, app: SchedrynApp) -> None:
         super().__init__()
         set_role(self, "page")
         self.app = app
         self.selected_id: int | None = None
+        self.selected_name = ""
+        self.form: Form
+        self.table: Table
         self.columns_layout = QHBoxLayout(self)
         self.columns_layout.setContentsMargins(PAGE_PADDING, PAGE_PADDING,
                                                PAGE_PADDING, PAGE_PADDING)
@@ -1381,24 +1724,74 @@ class EditableListTab(QFrame):
 
     def _update_edit_buttons(self, add_button: QPushButton, save_button: QPushButton,
                              clear_button: QPushButton) -> None:
-        """
-        New record: Add and Clear. Editing a record: Save Changes and Cancel
-        Edit, and Add is greyed out, so the open record cannot be added a
-        second time by mistake.
-        """
+        """New mode: Add and Clear. Edit mode: Save Changes and Cancel Edit."""
         editing = self.selected_id is not None
         add_button.setEnabled(not editing)
         save_button.setEnabled(editing)
         clear_button.setText("Cancel Edit" if editing else "Clear")
+
+    # --- unsaved changes -----------------------------------------------------
+
+    def form_place(self) -> str:
+        """Where unsaved changes would be, for the questions."""
+        if self.selected_id is None:
+            return "the " + self.NEW_TITLE + " form"
+        return "the " + self.NOUN + " form (editing " + self.selected_name + ")"
+
+    def unsaved_description(self) -> str | None:
+        """Where there are unsaved changes, or None (see SchedrynApp.closeEvent)."""
+        return self.form_place() if self.form.is_dirty() else None
+
+    def _may_discard(self) -> bool:
+        """True when nothing typed would be lost, or the lawyer chose to discard it."""
+        return not self.form.is_dirty() or ask_discard_changes(self.app, self.form_place())
+
+    def _on_table_select(self) -> None:
+        """One click on a row loads that record for editing."""
+        row_id = self.table.selected_id()
+        if row_id is None or row_id == self.selected_id:
+            return
+        if not self._may_discard():
+            # Keep editing: the record being edited stays selected (or none).
+            if self.selected_id is None:
+                self.table.clear_selection()
+            else:
+                self.table.select_id(self.selected_id)
+            self.app.set_status("Your changes were kept in " + self.form_place()
+                                + "; nothing was saved.")
+            return
+        self.select_record(row_id)
+
+    def select_record(self, row_id: int) -> None:
+        raise NotImplementedError
+
+    def clear(self) -> None:
+        """Clear (New mode) or Cancel Edit (Edit mode): back to an empty New
+        form. Asks first when unsaved changes would be lost."""
+        if not self._may_discard():
+            return
+        editing = self.selected_id is not None
+        self.reset_form()
+        self.app.set_status("Edit cancelled. Nothing was saved." if editing
+                            else "Form cleared.")
+
+    def reset_form(self) -> None:
+        """Empty the form in New mode and clear the table selection (no question)."""
+        raise NotImplementedError
+
+    def _no_changes(self) -> None:
+        show_info(self.app, "No changes to save", "There are no changes to save.")
 
 
 class ClientsTab(EditableListTab):
     """
     Clients: the add/update form on the left; the search bar, the client
     table and the selected client's appointment history on the right.
-    Selecting a client loads it into the form for editing.
+    Clicking a client once loads it into the form for editing.
     """
 
+    NOUN = "client"
+    NEW_TITLE = "New Client"
     COLUMNS = (
         ("name", "Name", 170),
         ("type", "Client Type", 150),
@@ -1417,9 +1810,8 @@ class ClientsTab(EditableListTab):
 
     def __init__(self, app: SchedrynApp) -> None:
         super().__init__(app)
-        self.selected_name = ""
 
-        self.form = Form(app, "New Client")
+        self.form = Form(app, self.NEW_TITLE)
         self.form.add_entry("name", "Name", required=True)
         self.form.add_choice("client_type", "Client type", database.CLIENT_TYPES,
                              required=True)
@@ -1427,6 +1819,7 @@ class ClientsTab(EditableListTab):
                             hint="e.g. 0917 123 4567 or (02) 8123 4567")
         self.form.add_entry("email", "E-mail")
         self.form.add_entry("address", "Address")
+        self.form.add_value("created", "Added on")       # Edit mode only
         self.form.required_messages["contact"] = (
             "Contact is required. Please enter a mobile or landline number "
             "(for example 0917 123 4567 or (02) 8123 4567).")
@@ -1459,8 +1852,7 @@ class ClientsTab(EditableListTab):
         right.addWidget(self.history_table, 2)
         self.columns_layout.addLayout(right, 1)
 
-        self._update_buttons()
-        self._show_history()
+        self.reset_form()
 
     # --- loading -----------------------------------------------------------
 
@@ -1491,10 +1883,8 @@ class ClientsTab(EditableListTab):
         self.search_entry.setText("")
         self.refresh()
 
-    def _on_table_select(self) -> None:
-        client_id = self.table.selected_id()
-        if client_id is not None and client_id != self.selected_id:
-            self.select_client(client_id)
+    def select_record(self, row_id: int) -> None:
+        self.select_client(row_id)
 
     def select_client(self, client_id: int) -> None:
         """Load a client into the form for editing and show their appointments."""
@@ -1509,10 +1899,13 @@ class ClientsTab(EditableListTab):
         self._show_history()
 
     def _load_form(self, client: dict) -> None:
+        """Show a saved client in the form (Edit mode); nothing is unsaved."""
         self.selected_name = client["name"]
         self.form.set({key: client[key]
                        for key in ("name", "client_type", "contact", "email", "address")})
         self.form.set_title("Edit Client")
+        self.form.show_value("created", format_timestamp(client["created_at"]))
+        self.form.mark_clean()
 
     def _show_history(self) -> None:
         if self.selected_id is None:
@@ -1537,51 +1930,74 @@ class ClientsTab(EditableListTab):
 
     # --- saving ------------------------------------------------------------
 
+    def _check_form(self) -> tuple[dict[str, str], dict] | None:
+        """The typed values and the client as it would be saved, or None if a
+        required field is blank or a detail is not valid (already shown)."""
+        if not self.app.check_required(self.form):
+            return None                              # warning shown; form kept as typed
+        values = self.form.get()
+        checked = self.app.run_action(
+            client_manager.check_client, values["name"], values["client_type"],
+            values["contact"], values["email"], values["address"])
+        return None if checked is None else (values, checked)
+
     def add(self) -> None:
         if self.selected_id is not None:            # the button is greyed out then
             self.app.show_warning("A client is open for editing. Use Save Changes, "
                                   "or Cancel Edit to start a new client.")
             return
-        if not self.app.check_required(self.form):
-            return                                  # warning shown; form kept as typed
-        values = self.form.get()
+        checked = self._check_form()
+        if checked is None:
+            return
+        values, client = checked                     # checked: saved at once, no question
         client = self.app.run_action(
             client_manager.add_client, self.app.connection, values["name"],
-            values["client_type"], values["contact"], values["email"], values["address"])
+            values["client_type"], values["contact"], values["email"], values["address"],
+            now=self.app.clock())
         if client is None:
             return                                  # warning shown; form kept as typed
         self.app.set_status("Client " + client["name"] + " added.")
         self.search_entry.setText("")               # so the new client is listed
-        self.selected_id = client["client_id"]
-        self._load_form(client)                     # shows the saved (cleaned) details
-        self._update_buttons()
+        self.reset_form()                           # ready for the next client
         self.refresh()
+        show_success(self.app, "Client added successfully.")
 
     def save_changes(self) -> None:
         if self.selected_id is None:
             return
-        if not self.app.check_required(self.form):
+        checked = self._check_form()
+        if checked is None:
             return
-        values = self.form.get()
+        values, client = checked
+        if not self.form.is_dirty():
+            self._no_changes()
+            return
+        if not confirm_save_changes(self.app):
+            self.app.set_status("Changes not saved. You are still editing "
+                                + self.selected_name + ".")
+            return
         client = self.app.run_action(
             client_manager.update_client, self.app.connection, self.selected_id,
             values["name"], values["client_type"], values["contact"], values["email"],
             values["address"])
         if client is None:
-            return
+            return                                  # warning shown; form kept as typed
         self.app.set_status("Client " + client["name"] + " updated.")
-        self._load_form(client)
-        self.refresh()
+        self._load_form(client)                     # the saved (cleaned) details
+        self.refresh()                              # the client stays selected
+        show_success(self.app, "Client updated successfully.")
 
-    def clear(self) -> None:
-        """Empty the form for a new client (Cancel Edit while editing)."""
+    def reset_form(self) -> None:
+        """Empty the form for a new client (New mode); nothing is selected."""
         self.selected_id = None
         self.selected_name = ""
         self.form.clear()
-        self.form.set_title("New Client")
+        self.form.set_title(self.NEW_TITLE)
+        self.form.show_value("created", "")
         self.table.clear_selection()
         self._update_buttons()
         self._show_history()
+        self.form.mark_clean()
 
     def _update_buttons(self) -> None:
         self._update_edit_buttons(self.add_button, self.save_button, self.clear_button)
@@ -1591,9 +2007,11 @@ class ServicesTab(EditableListTab):
     """
     Legal services: the add/update form on the left; the table of all
     services (active and inactive) with Activate/Deactivate on the right.
-    Selecting a service loads it into the form for editing.
+    Clicking a service once loads it into the form for editing.
     """
 
+    NOUN = "legal service"
+    NEW_TITLE = "New Legal Service"
     # Status sits beside the service name, so both are read together.
     COLUMNS = (
         ("name", "Legal Service", 210),
@@ -1607,19 +2025,18 @@ class ServicesTab(EditableListTab):
         super().__init__(app)
         self.services: dict[int, dict] = {}         # last loaded, by service_id
 
-        self.form = Form(app, "New Legal Service")
+        self.form = Form(app, self.NEW_TITLE)
         self.form.add_entry("name", "Name", required=True)
         self.form.add_choice("category", "Category", database.SERVICE_CATEGORIES,
                              required=True)
         self.form.add_entry("fee", "Fee (₱)", required=True,
                             hint="In pesos, e.g. 1500 or 1,500.50")
-        self.form.add_entry("duration", "Duration", required=True,
-                            hint="In minutes, e.g. 60")
+        self.form.add_duration("duration", "Duration", required=True,
+                               hint="A usual duration, or Custom for any number of minutes")
+        self.form.add_value("created", "Added on")       # Edit mode only
         self.form.required_messages.update({
             "fee": "Fee is required. Please enter the fee in pesos "
-                   "(for example 1500 or 1,500.50).",
-            "duration": "Duration is required. Please enter the duration in whole "
-                        "minutes (for example 60)."})
+                   "(for example 1500 or 1,500.50)."})
         self.add_button = make_button("Add Service", self.add, "primary")
         self.save_button = make_button("Save Changes", self.save_changes)
         self.clear_button = make_button("Clear", self.clear)
@@ -1639,7 +2056,7 @@ class ServicesTab(EditableListTab):
         add_buttons(actions_layout, self.activate_button, self.deactivate_button)
         right.addWidget(actions)
         self.columns_layout.addLayout(right, 1)
-        self._update_buttons()
+        self.reset_form()
 
     # --- loading -----------------------------------------------------------
 
@@ -1659,10 +2076,8 @@ class ServicesTab(EditableListTab):
             self.table.select_id(self.selected_id)
         self._update_buttons()
 
-    def _on_table_select(self) -> None:
-        service_id = self.table.selected_id()
-        if service_id is not None and service_id != self.selected_id:
-            self.select_service(service_id)
+    def select_record(self, row_id: int) -> None:
+        self.select_service(row_id)
 
     def select_service(self, service_id: int) -> None:
         """Load a service into the form for editing."""
@@ -1677,65 +2092,115 @@ class ServicesTab(EditableListTab):
         self._update_buttons()
 
     def _load_form(self, service: dict) -> None:
+        """Show a saved service in the form (Edit mode); nothing is unsaved. A
+        duration that is not one of the usual ones is shown under Custom."""
+        self.selected_name = service["name"]
         self.form.set({"name": service["name"], "category": service["category"],
                        "fee": amount_text(service["price_centavos"]),
                        "duration": service["duration_min"]})
         self.form.set_title("Edit Legal Service")
+        self.form.show_value("created", format_timestamp(service["created_at"]))
+        self.form.mark_clean()
 
     # --- saving ------------------------------------------------------------
+
+    def _check_form(self) -> tuple[dict[str, str], dict] | None:
+        """The typed values and the service as it would be saved, or None if
+        a required field is blank or a detail is not valid (already shown)."""
+        if not self.app.check_required(self.form):
+            return None
+        values = self.form.get()
+        checked = self.app.run_action(
+            service_manager.check_service, self.app.connection, values["name"],
+            values["category"], values["fee"], values["duration"], self.selected_id)
+        return None if checked is None else (values, checked)
 
     def add(self) -> None:
         if self.selected_id is not None:            # the button is greyed out then
             self.app.show_warning("A legal service is open for editing. Use Save "
                                   "Changes, or Cancel Edit to start a new service.")
             return
-        if not self.app.check_required(self.form):
+        checked = self._check_form()
+        if checked is None:
             return
-        values = self.form.get()
+        values, service = checked                    # checked: saved at once, no question
         service = self.app.run_action(
             service_manager.add_service, self.app.connection, values["name"],
-            values["category"], values["fee"], values["duration"])
+            values["category"], values["fee"], values["duration"], now=self.app.clock())
         if service is None:
             return
         self.app.set_status("Legal service " + service["name"] + " added.")
-        self.selected_id = service["service_id"]
-        self._load_form(service)
+        self.reset_form()                           # ready for the next service
         self.refresh()
+        show_success(self.app, "Legal service added successfully.")
 
     def save_changes(self) -> None:
         if self.selected_id is None:
             return
-        if not self.app.check_required(self.form):
+        checked = self._check_form()
+        if checked is None:
             return
-        values = self.form.get()
+        values, service = checked
+        if not self.form.is_dirty():
+            self._no_changes()
+            return
+        if not confirm_save_changes(self.app):
+            self.app.set_status("Changes not saved. You are still editing "
+                                + self.selected_name + ".")
+            return
         service = self.app.run_action(
             service_manager.update_service, self.app.connection, self.selected_id,
             values["name"], values["category"], values["fee"], values["duration"])
         if service is None:
             return
         self.app.set_status("Legal service " + service["name"] + " updated.")
+        self.services[self.selected_id] = service
         self._load_form(service)
-        self.refresh()
+        self.refresh()                              # the service stays selected
+        show_success(self.app, "Legal service updated successfully.")
 
     def change_status(self, activate: bool) -> None:
+        """Activate or Deactivate the selected service, after a confirmation."""
         if self.selected_id is None:
+            return
+        service = self.app.run_action(service_manager.check_status_change,
+                                      self.app.connection, self.selected_id, activate)
+        if service is None:
+            return                                  # e.g. already active; nothing changed
+        name = service["name"]
+        if activate:
+            asked = confirm(self.app, "Activate legal service",
+                            "Activate " + name + "?", "Activate")
+        else:
+            asked = confirm(self.app, "Deactivate legal service",
+                            "Deactivate " + name + "?\n\nIt will not be offered for new "
+                            "appointments; booked appointments keep it.",
+                            "Deactivate", warning=True)
+        if not asked:
+            self.app.set_status(name + " was not changed. It is still "
+                                + service["status"].lower() + ".")
             return
         action = (service_manager.activate_service if activate
                   else service_manager.deactivate_service)
         service = self.app.run_action(action, self.app.connection, self.selected_id)
         if service is None:
             return
-        self.app.set_status("Legal service " + service["name"] + " is now "
-                            + service["status"].lower() + ".")
+        status = service["status"].lower()
+        self.app.set_status("Legal service " + service["name"] + " is now " + status + ".")
         self.refresh()
+        show_success(self.app, "Legal service " + ("activated" if activate else "deactivated")
+                     + " successfully.")
 
-    def clear(self) -> None:
-        """Empty the form for a new service (Cancel Edit while editing)."""
+    def reset_form(self) -> None:
+        """Empty the form for a new service (New mode); nothing is selected."""
         self.selected_id = None
+        self.selected_name = ""
         self.form.clear()
-        self.form.set_title("New Legal Service")
+        self.form.set_title(self.NEW_TITLE)
+        self.form.show_value("created", "")
         self.table.clear_selection()
         self._update_buttons()
+        self.form.mark_clean()
 
     def _update_buttons(self) -> None:
         """Grey out actions that do not apply (the managers still check)."""
@@ -1755,6 +2220,12 @@ class AppointmentsTab(QFrame):
     changes are allowed, no cancelling once paid or linked to a notarial
     entry) is checked by appointment_manager. Buttons that cannot apply are
     greyed out only as a hint; the manager still decides.
+
+    Booking, rescheduling and every status change are checked first
+    (appointment_manager.check_...), then confirmed, then saved, and only then
+    is success shown. A possible conflict of interest is part of the booking
+    question, so booking asks once. After booking, the form is cleared and
+    nothing is selected.
     """
 
     # Status sits beside the reference, so both are read together.
@@ -1774,7 +2245,7 @@ class AppointmentsTab(QFrame):
     # (key, caption) for the two columns of the details panel
     DETAILS_LEFT = (("client", "Client"), ("service", "Legal service"),
                     ("when", "Date and time"), ("matter", "Legal matter"),
-                    ("adverse", "Adverse party"))
+                    ("adverse", "Adverse party"), ("booked", "Booked on"))
     DETAILS_RIGHT = (("fee", "Fee"), ("paid", "Total paid"), ("balance", "Balance"),
                      ("payment", "Payment status"), ("conflict", "Conflict check"))
 
@@ -1847,6 +2318,7 @@ class AppointmentsTab(QFrame):
         right.addWidget(self._build_details())
         columns.addLayout(right, 1)
         self._show_details()
+        self.form.mark_clean()
 
     def _build_details(self) -> QFrame:
         panel = set_role(QFrame(), "panel")
@@ -1887,7 +2359,8 @@ class AppointmentsTab(QFrame):
             reschedule_layout.addWidget(widget)
         reschedule_layout.addWidget(label("Date from the calendar; time HH:MM", "hint"))
         reschedule_layout.addStretch(1)
-        body.addWidget(reschedule, 6, 0, 1, 4)
+        next_row = max(len(self.DETAILS_LEFT), len(self.DETAILS_RIGHT)) + 1
+        body.addWidget(reschedule, next_row, 0, 1, 4)
 
         actions, actions_layout = hbox(margins=(0, 10, 0, 0))
         self.confirm_button = make_button("Confirm", self.confirm, "primary")
@@ -1895,10 +2368,10 @@ class AppointmentsTab(QFrame):
         self.cancel_button = make_button("Cancel Appointment", self.cancel, "danger")
         add_buttons(actions_layout, self.confirm_button, self.complete_button,
                     self.cancel_button)
-        body.addWidget(actions, 7, 0, 1, 4)
+        body.addWidget(actions, next_row + 1, 0, 1, 4)
         # Says why Cancel is greyed out for an open appointment; on its own line.
         self.cancel_note = label("", "hint", wrap=True)
-        body.addWidget(self.cancel_note, 8, 0, 1, 4)
+        body.addWidget(self.cancel_note, next_row + 2, 0, 1, 4)
         self.cancel_note.hide()
         return panel
 
@@ -1908,9 +2381,13 @@ class AppointmentsTab(QFrame):
         """Reload the drop-down lists, the table and the details. What is
         being typed in the form is kept. Stops at the first problem, so a
         database error is reported once."""
+        unchanged = not self.form.is_dirty()
         self._set_earliest_dates()
         if self._load_choices() and self._load_table():
             self._show_details()
+        if unchanged:
+            # A new day can move the date field on; that is not typing.
+            self.form.mark_clean()
 
     def _set_earliest_dates(self) -> None:
         """Past days cannot be picked in the calendars (the manager refuses
@@ -2063,6 +2540,7 @@ class AppointmentsTab(QFrame):
                      + " – " + appointment["end_time"]),
             "matter": appointment["legal_matter"],
             "adverse": appointment["adverse_party"] or "None",
+            "booked": format_timestamp(appointment["created_at"]),
             "fee": format_pesos(summary["fee_centavos"]),
             "paid": format_pesos(summary["total_paid_centavos"]),
             "balance": format_pesos(summary["balance_centavos"]),
@@ -2090,9 +2568,14 @@ class AppointmentsTab(QFrame):
 
     # --- booking -----------------------------------------------------------
 
+    def unsaved_description(self) -> str | None:
+        """Where there are unsaved changes, or None (see SchedrynApp.closeEvent)."""
+        return "the New Appointment form" if self.form.is_dirty() else None
+
     def book(self) -> None:
-        """Book Appointment: check the form, ask about any possible conflict of
-        interest, save, then select the new appointment and say what was booked."""
+        """Book Appointment: check the form and the scheduling rules, ask once
+        (about the booking, and any possible conflict of interest), save, then
+        clear the form and say what was booked. Nothing is selected."""
         if not self.app.check_required(self.form):
             return                                   # warning shown; form kept as typed
         values = self.form.get()
@@ -2104,6 +2587,14 @@ class AppointmentsTab(QFrame):
             return
         connection = self.app.connection
 
+        # Office hours, past times, the free time slot and an active service
+        # are checked before asking; nothing is saved yet.
+        booking = self.app.run_action(
+            appointment_manager.check_booking, connection, client_id,
+            service["service_id"], values["legal_matter"], values["adverse_party"],
+            values["date"], values["start_time"], self.app.clock())
+        if booking is None:
+            return                                   # warning shown; form kept as typed
         conflicts = self.app.run_action(appointment_manager.find_conflicts, connection,
                                         client_id, values["adverse_party"])
         if conflicts is None:
@@ -2115,11 +2606,12 @@ class AppointmentsTab(QFrame):
                        + "\n\nBook this appointment anyway? The conflict check will be "
                          "saved as Acknowledged.")
             if not ask_yes_no(self.app, "Possible conflict of interest", message,
-                              warning=True):
+                              warning=True, yes_text="Book Anyway", no_text="Go Back"):
                 self.app.set_status("Booking stopped: the possible conflict of interest "
                                     "was not acknowledged. Nothing was saved.")
                 return
             acknowledged = True
+        # Otherwise an ordinary booking: saved at once, with no question.
 
         # The manager checks everything again, including the conflict check.
         appointment = self.app.run_action(
@@ -2130,33 +2622,51 @@ class AppointmentsTab(QFrame):
             return                                   # warning shown; form kept as typed
         reference = appointment["appointment_reference"]
         self.app.set_status("Appointment " + reference + " booked.")
-        self.clear_form()
+        self._reset_form()                           # ready for the next booking
         self.search_entry.setText("")                # so the new appointment is listed
         self.date_filter_entry.setText("")
-        self.selected_id = appointment["appointment_id"]
+        self.selected_id = None                      # nothing is selected afterwards
+        self.table.clear_selection()
         self._load_table()
-        self._show_details(reset_reschedule=True)
-        show_info(self.app, "Appointment booked",
-                  "Appointment " + reference + " has been booked successfully.\n\n"
-                  "Client: " + appointment["client_name"] + "\n"
-                  "Legal service: " + appointment["service_name"] + "\n"
-                  "Legal matter: " + appointment["legal_matter"] + "\n"
-                  "Date: " + appointment["appointment_date"] + "\n"
-                  "Time: " + appointment["start_time"] + " – " + appointment["end_time"]
-                  + "\n"
-                  "Fee: " + format_pesos(appointment["fee_centavos"]) + "\n"
-                  "Status: " + appointment["status"] + "\n\n"
-                  "It is now selected in the appointment list.")
+        self._show_details()
+        show_success(self.app, "Appointment booked successfully.")
 
     def clear_form(self) -> None:
+        """The Clear button: empty the booking form (asks first if anything
+        typed would be lost)."""
+        if self.form.is_dirty() and not ask_discard_changes(self.app,
+                                                            "the New Appointment form"):
+            return
+        self._reset_form()
+
+    def _reset_form(self) -> None:
         self.form.clear()
         self._show_service_details()
+        self.form.mark_clean()
 
     # --- actions on the selected appointment -------------------------------
 
+    def _check_change(self, new_status: str) -> dict | None:
+        """The selected appointment if it may change to new_status (else a
+        warning has been shown and None is returned; nothing changed)."""
+        if self.selected_id is None:
+            return None
+        return self.app.run_action(appointment_manager.check_status_change,
+                                   self.app.connection, self.selected_id, new_status)
+
     def confirm(self) -> None:
-        """Confirm, then offer to record a payment. Confirming never records
-        one: a payment is saved only from the Record Payment form."""
+        """Confirm (after asking), then offer to record a payment. Confirming
+        never records one: a payment is saved only from the Record Payment form."""
+        appointment = self._check_change("Confirmed")
+        if appointment is None:
+            return
+        if not confirm(self.app, "Confirm appointment",
+                       "Confirm appointment " + appointment["appointment_reference"]
+                       + "?\n\nConfirming does not record a payment.",
+                       "Confirm Appointment", "Go Back"):
+            self.app.set_status("Appointment " + appointment["appointment_reference"]
+                                + " was not confirmed. It is still Pending.")
+            return
         appointment = self._change_status(appointment_manager.confirm_appointment,
                                           "confirmed")
         if appointment is None:
@@ -2166,39 +2676,49 @@ class AppointmentsTab(QFrame):
                                       self.app.connection, appointment_id)
         if summary is None:
             return
-        reference = appointment["appointment_reference"]
         if summary["balance_centavos"] <= 0:
-            show_info(self.app, "Appointment confirmed",
-                      "Appointment " + reference + " is confirmed.\n\n"
-                      "Its legal fee of " + format_pesos(summary["fee_centavos"])
-                      + " is already fully paid, so no payment is needed.")
+            show_success(self.app, "Appointment confirmed successfully.")
             return
+        # Not fully paid: the success and the offer to pay are one question.
         if ask_yes_no(self.app, "Record a payment?",
-                      "Appointment " + reference + " is confirmed.\n\n"
-                      "Legal fee: " + format_pesos(summary["fee_centavos"]) + "\n"
-                      "Balance: " + format_pesos(summary["balance_centavos"])
-                      + " (" + summary["payment_status"] + ")\n\n"
-                      "Do you want to record a payment now?"):
+                      "Appointment confirmed successfully.\n\n"
+                      "Do you want to record a payment now?",
+                      yes_text="Record Payment", no_text="Not Now"):
             self.app.open_payment(appointment_id)
 
     def complete(self) -> None:
-        if self.current is None:
+        appointment = self._check_change("Completed")
+        if appointment is None:
             return
-        if ask_yes_no(self.app, "Complete appointment",
-                      "Mark " + self.current["appointment_reference"] + " as Completed?\n\n"
-                      "A completed appointment cannot be changed afterwards."):
-            self._change_status(appointment_manager.complete_appointment, "completed")
+        if not confirm(self.app, "Complete appointment",
+                       "Mark appointment " + appointment["appointment_reference"]
+                       + " as Completed?\n\nIt cannot be changed afterwards.",
+                       "Mark as Completed", "Go Back"):
+            self.app.set_status("Appointment " + appointment["appointment_reference"]
+                                + " was not changed. It is still Confirmed.")
+            return
+        appointment = self._change_status(appointment_manager.complete_appointment,
+                                          "completed")
+        if appointment is not None:
+            show_success(self.app, "Appointment completed successfully.")
 
     def cancel(self) -> None:
-        if self.current is None:
+        appointment = self._check_change("Cancelled")
+        if appointment is None:
+            return                                   # e.g. paid: cannot be cancelled
+        if not confirm(self.app, "Cancel appointment",
+                       "Cancel appointment " + appointment["appointment_reference"]
+                       + "?\n\nIts time slot will be freed and it will stay on record "
+                       "as Cancelled. This cannot be undone.",
+                       "Cancel Appointment", "Keep Appointment", warning=True,
+                       destructive=True):
+            self.app.set_status("Appointment " + appointment["appointment_reference"]
+                                + " was not cancelled.")
             return
-        a = self.current
-        if ask_yes_no(self.app, "Cancel appointment",
-                      "Cancel " + a["appointment_reference"] + " for " + a["client_name"]
-                      + " on " + a["appointment_date"] + " at " + a["start_time"] + "?\n\n"
-                      "Its time slot will be freed. A cancelled appointment cannot be "
-                      "changed afterwards.", warning=True):
-            self._change_status(appointment_manager.cancel_appointment, "cancelled")
+        appointment = self._change_status(appointment_manager.cancel_appointment,
+                                          "cancelled")
+        if appointment is not None:
+            show_success(self.app, "Appointment cancelled successfully.")
 
     def _change_status(self, action: Callable[..., dict], done: str) -> dict | None:
         """Run a status change; returns the changed appointment, or None."""
@@ -2216,18 +2736,34 @@ class AppointmentsTab(QFrame):
     def reschedule(self) -> None:
         if self.selected_id is None:
             return
+        moved = self.app.run_action(
+            appointment_manager.check_reschedule, self.app.connection, self.selected_id,
+            self.new_date_entry.text(), self.new_time_entry.text(), self.app.clock())
+        if moved is None:
+            return                                   # warning shown; nothing changed
+        if not confirm(self.app, "Reschedule appointment",
+                       "Reschedule appointment " + moved["appointment_reference"] + "?\n\n"
+                       "From: " + moved["appointment_date"] + ", " + moved["start_time"]
+                       + " – " + moved["end_time"] + "\n"
+                       "To: " + moved["new_date"] + ", " + moved["new_start_time"] + " – "
+                       + moved["new_end_time"],
+                       "Reschedule", "Go Back"):
+            self.app.set_status("Appointment " + moved["appointment_reference"]
+                                + " was not rescheduled.")
+            return
         appointment = self.app.run_action(
             appointment_manager.reschedule_appointment, self.app.connection,
             self.selected_id, self.new_date_entry.text(), self.new_time_entry.text(),
             self.app.clock())
         if appointment is None:
             return
+        when = (appointment["appointment_date"] + ", " + appointment["start_time"] + " – "
+                + appointment["end_time"])
         self.app.set_status("Appointment " + appointment["appointment_reference"]
-                            + " moved to " + appointment["appointment_date"] + ", "
-                            + appointment["start_time"] + " – " + appointment["end_time"]
-                            + ".")
+                            + " moved to " + when + ".")
         self._load_table()
         self._show_details(reset_reschedule=True)
+        show_success(self.app, "Appointment rescheduled successfully.")
 
 
 class NotarialRegisterTab(QFrame):
@@ -2239,7 +2775,21 @@ class NotarialRegisterTab(QFrame):
     Entries are PERMANENT. This screen can only add and show them: there is
     no edit or delete, and an entry is saved only after the lawyer confirms.
     notarial_register_manager checks every rule (Doc. No. used once per Book
-    and Series, dates, identity, 'Other' needs remarks, linked appointment).
+    and Series, dates, identity, the approved acts, linked appointment).
+
+    Entry date and Time are filled in automatically and cannot be typed:
+    when a new entry is started (the first detail typed or chosen in an empty
+    form, or Next Doc. No.), the computer's local date and time are captured
+    once (YYYY-MM-DD, 24-hour HH:MM). They stay the same while the form is
+    filled in and are saved exactly as captured; Clear or a successful save
+    starts a new entry, which captures its own time.
+
+    Book No. must be a Roman numeral in capital letters (the manager checks
+    it). Next Doc. No. fills in the next number for the Book and Series, and
+    while that suggestion is untouched it follows any change of Book No. or
+    Series. The Notarial act list offers only database.NOTARIAL_ACT_CHOICES;
+    older entries with another act (or another kind of Book No.) are shown
+    exactly as saved.
     """
 
     COLUMNS = (
@@ -2261,11 +2811,11 @@ class NotarialRegisterTab(QFrame):
                          "cannot be edited or deleted. Do you want to continue?")
     EVIDENCE_LABEL = "Evidence of identity"
     REMARKS_LABEL = "Remarks"
-    OTHER_ACT = "Other"
     # What each fee basis means, shown under the drop-down list once chosen.
     FEE_BASIS_HINTS = {"Regular": "Paid by the principal for this notarial act",
                        "Retainer": "Charged to the client's retainer agreement"}
     NO_FEE_BASIS_HINT = "Regular fee, or charged to a retainer"
+    TIME_HINT = "Recorded automatically when you start the entry (YYYY-MM-DD, 24-hour HH:MM)"
     NOT_RECORDED = "Not recorded (entry saved before the fee basis was asked)"
 
     def __init__(self, app: SchedrynApp) -> None:
@@ -2274,21 +2824,31 @@ class NotarialRegisterTab(QFrame):
         self.app = app
         self.selected_id: int | None = None
         self.appointment_choices: dict[str, int | None] = {self.NO_LINK: None}
+        self.started_at: datetime | None = None   # when the entry was started
+        self.doc_no_follows = False                # Doc. No. is an untouched suggestion
+        self._filling = False                      # the screen itself is filling the form
         columns = QHBoxLayout(self)
         columns.setContentsMargins(PAGE_PADDING, PAGE_PADDING, PAGE_PADDING, PAGE_PADDING)
         columns.setSpacing(12)
 
         # Entry form (left); it scrolls on small screens.
         self.form = Form(app, "New Register Entry", scrollable=True, row_gap=3)
-        self.form.add_entry_pair("book_no", "Book No.", "series", "Series", required=True)
+        self.form.add_entry_pair("book_no", "Book No.", "series", "Series", required=True,
+                                 hint=notarial_register_manager.BOOK_NO_HINT)
         self.form.add_entry_pair("page_no", "Page No.", "doc_no", "Doc. No.",
                                  required=True, widths=(90, 60))
         self.next_doc_button = make_button("Next Doc. No.", self.suggest_doc_no)
         add_buttons(self.form.add_field_row(), self.next_doc_button)
+        # Filled in automatically when the entry is started; cannot be typed.
         self.form.add_entry_pair("entry_date", "Entry date", "entry_time", "Time",
-                                 required=True, widths=(100, 60),
-                                 hint="YYYY-MM-DD and 24-hour HH:MM")
-        self.form.add_choice("notarial_act", "Notarial act", database.NOTARIAL_ACTS,
+                                 required=True, widths=(100, 60), hint=self.TIME_HINT)
+        for key in ("entry_date", "entry_time"):
+            field = self.form.fields[key]
+            field.setReadOnly(True)
+            field.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            field.setToolTip(self.TIME_HINT)
+        self.form.untracked.update({"entry_date", "entry_time"})
+        self.form.add_choice("notarial_act", "Notarial act", database.NOTARIAL_ACT_CHOICES,
                              required=True)
         self.form.add_entry("document_title", "Document title", required=True)
         self.form.add_entry("principal_names", "Principal names", required=True)
@@ -2311,14 +2871,16 @@ class NotarialRegisterTab(QFrame):
         self.appointment_filter.attach(link)
         self.form.hints["appointment"].setWordWrap(True)
         link.currentTextChanged.connect(lambda text: self._show_linked_appointment())
-        self.form.add_entry("remarks", self.REMARKS_LABEL, hint=" ")
+        self.form.add_entry("remarks", self.REMARKS_LABEL, hint="Optional")
         self.form.required_messages.update({
             "series": "Series is required. Please enter the Series year "
                       "(for example 2026).",
-            "entry_date": "Entry date is required. Please enter the date of the "
-                          "notarial act as YYYY-MM-DD (for example 2026-12-02).",
-            "entry_time": "Entry time is required. Please enter the time of the "
-                          "notarial act in 24-hour HH:MM format (for example 14:30).",
+            "entry_date": "Entry date and time are filled in automatically when you "
+                          "start a new entry. Please click Clear and enter the details "
+                          "again.",
+            "entry_time": "Entry date and time are filled in automatically when you "
+                          "start a new entry. Please click Clear and enter the details "
+                          "again.",
             "competent_evidence": "Evidence of identity is required when the principal is "
                                   "not personally known. Please enter the ID presented "
                                   "(for example: Passport P1234567), or tick \"Personally "
@@ -2326,20 +2888,22 @@ class NotarialRegisterTab(QFrame):
             "fee_basis": "Fee basis is required. Please choose "
                          + " or ".join(database.NOTARIAL_FEE_BASES) + ".",
             "fee": "Notarial fee is required. Please enter the fee in pesos "
-                   "(for example 300 or 1,500.50).",
-            "remarks": "Remarks are required for the act 'Other'. Please name the "
-                       "specific notarial act in Remarks."})
+                   "(for example 300 or 1,500.50)."})
         self.save_button = make_button("Save Entry", self.save_entry, "primary")
         self.clear_button = make_button("Clear", self.clear_form)
         add_buttons(self.form.add_button_row(), self.save_button, self.clear_button)
         self.form.finish()
-        # Keep the * marks and hints in step with the act and the identity box.
-        self.form.fields["notarial_act"].currentTextChanged.connect(
-            lambda text: self._show_requirements())
+        # Keep the * mark and hint of Evidence of identity in step with the box.
         self.personally_known_check.toggled.connect(lambda checked: self._show_requirements())
         self.form.fields["fee_basis"].currentTextChanged.connect(
             lambda text: self.form.set_hint(
                 "fee_basis", self.FEE_BASIS_HINTS.get(text, self.NO_FEE_BASIS_HINT)))
+        # Starting an entry captures its date and time (see _on_form_changed);
+        # a suggested Doc. No. follows the Book No. and Series.
+        self.form.watch(self._on_form_changed)
+        for key in ("book_no", "series"):
+            self.form.fields[key].textChanged.connect(lambda text: self._follow_book())
+        self.form.fields["doc_no"].textChanged.connect(lambda text: self._doc_no_typed())
         columns.addWidget(self.form.panel)
 
         # Search bar, register table and details (right)
@@ -2381,6 +2945,7 @@ class NotarialRegisterTab(QFrame):
 
         self._show_requirements()
         self._show_details()
+        self.form.mark_clean()
 
     # --- loading -----------------------------------------------------------
 
@@ -2396,6 +2961,17 @@ class NotarialRegisterTab(QFrame):
                                            self.app.connection)
         if appointments is None:
             return False
+        unchanged = not self.form.is_dirty()
+        self._filling = True                     # reloading the list starts nothing
+        try:
+            self._fill_choices(appointments)
+        finally:
+            self._filling = False
+        if unchanged:
+            self.form.mark_clean()
+        return True
+
+    def _fill_choices(self, appointments: list[dict]) -> None:
         chosen = self.appointment_choices.get(self.form.value("appointment"))
         # A cancelled appointment cannot be linked, so it is not offered.
         self.appointment_choices = {self.NO_LINK: None}
@@ -2409,7 +2985,6 @@ class NotarialRegisterTab(QFrame):
         self.appointment_filter.set_choices(
             [text for text in self.appointment_choices if text != self.NO_LINK],
             keep=chosen_text)
-        return True
 
     def _show_linked_appointment(self) -> None:
         """Spell out the linked appointment under the list, where the whole
@@ -2522,53 +3097,98 @@ class NotarialRegisterTab(QFrame):
     # --- the form ----------------------------------------------------------
 
     def _show_requirements(self) -> None:
-        """Mark Remarks and Evidence of identity * when they are required, and
-        say why. (The manager enforces both rules.)"""
-        other = self.form.value("notarial_act") == self.OTHER_ACT
-        self.form.set_required("remarks", self.REMARKS_LABEL, other)
-        self.form.set_hint("remarks", "Required for 'Other': name the act"
-                           if other else "Optional")
+        """Mark Evidence of identity * when it is required, and say why. (The
+        manager enforces the rule.)"""
         known = self.personally_known_check.isChecked()
         self.form.set_required("competent_evidence", self.EVIDENCE_LABEL, not known)
         self.form.set_hint("competent_evidence",
                            "Optional when personally known" if known
                            else "Required if not personally known")
 
+    def unsaved_description(self) -> str | None:
+        """Where there are unsaved changes, or None (see SchedrynApp.closeEvent)."""
+        return "the New Register Entry form" if self.form.is_dirty() else None
+
+    # --- the entry's date and time -------------------------------------------
+
+    def _on_form_changed(self) -> None:
+        """The first detail typed or chosen in an empty form starts the entry."""
+        if self._filling or self.started_at is not None or not self.form.is_dirty():
+            return
+        self._start_entry()
+
+    def _start_entry(self) -> None:
+        """Capture this computer's local date and time once, for this entry."""
+        self.started_at = self.app.clock().replace(second=0, microsecond=0)
+        self._filling = True
+        try:
+            self.form.set_value("entry_date", self.started_at.strftime("%Y-%m-%d"))
+            self.form.set_value("entry_time", self.started_at.strftime("%H:%M"))
+        finally:
+            self._filling = False
+
+    # --- Doc. No. ------------------------------------------------------------
+
     def suggest_doc_no(self) -> None:
         """Put the next Doc. No. for the Book and Series in the form (nothing
-        is saved; any other unused number may still be typed)."""
+        is saved; any other unused number may still be typed). Until the
+        number is changed by hand it follows the Book No. and Series."""
         values = self.form.get()
         doc_no = self.app.run_action(notarial_register_manager.suggest_next_doc_no,
                                      self.app.connection, values["book_no"],
                                      values["series"])
         if doc_no is None:
             return
-        self.form.set_value("doc_no", doc_no)
+        self._set_doc_no(str(doc_no))
         self.app.set_status("Suggested Doc. No. " + str(doc_no) + " for Book No. "
                             + values["book_no"].strip() + ", Series "
                             + values["series"].strip() + ". Nothing has been saved.")
 
-    def save_entry(self) -> None:
-        # Blank required fields are named before the lawyer is asked to make
-        # the entry permanent; the manager checks everything again.
-        if not self.app.check_required(self.form):
-            return                                   # warning shown; form kept as typed
-        values = self.form.get()
-        appointment_id = self.appointment_choices.get(values["appointment"])
-        summary = ("Doc. No. " + values["doc_no"].strip() + ", Page No. "
-                   + values["page_no"].strip() + ", Book No. " + values["book_no"].strip()
-                   + ", Series " + values["series"].strip() + "\n"
-                   + values["notarial_act"] + " · " + values["document_title"].strip()
-                   + "\n" + values["principal_names"].strip() + "\n"
-                   + "Notarial fee: ₱" + values["fee"].strip() + " (" + values["fee_basis"]
-                   + ")")
-        if not ask_yes_no(self.app, "Save notarial register entry",
-                          summary + "\n\n" + self.PERMANENT_WARNING, warning=True):
-            self.app.set_status("Register entry not saved. Nothing was saved.")
+    def _set_doc_no(self, text: str) -> None:
+        """Fill Doc. No. with a suggestion (it then follows Book No. and Series)."""
+        self._filling = True
+        try:
+            self.form.set_value("doc_no", text)
+        finally:
+            self._filling = False
+        self.doc_no_follows = True
+        self._on_form_changed()                  # a suggestion also starts the entry
+
+    def _doc_no_typed(self) -> None:
+        """A Doc. No. typed (or cleared) by hand is kept as it is."""
+        if not self._filling:
+            self.doc_no_follows = False
+
+    def _follow_book(self) -> None:
+        """Book No. or Series changed: a suggested Doc. No. is worked out again
+        for the new Book and Series (left blank while they are not valid)."""
+        if self._filling or not self.doc_no_follows:
             return
 
-        entry = self.app.run_action(
-            notarial_register_manager.create_entry, self.app.connection,
+        def next_number() -> str:
+            try:
+                return str(notarial_register_manager.suggest_next_doc_no(
+                    self.app.connection, self.form.value("book_no"),
+                    self.form.value("series")))
+            except ValueError:
+                return ""                        # e.g. still typing the Book No.
+
+        doc_no = self.app.run_action(next_number)  # a database problem is shown
+        if doc_no is None:
+            return
+        self._set_doc_no(doc_no)
+        if doc_no:
+            self.app.set_status("Doc. No. " + str(doc_no) + " is the next number for "
+                                "Book No. " + self.form.value("book_no").strip()
+                                + ", Series " + self.form.value("series").strip()
+                                + ". Nothing has been saved.")
+
+    # --- saving --------------------------------------------------------------
+
+    def _entry_values(self) -> dict[str, Any]:
+        """The form's values as notarial_register_manager takes them."""
+        values = self.form.get()
+        return dict(
             book_no=values["book_no"], series_year_text=values["series"],
             page_no_text=values["page_no"], doc_no_text=values["doc_no"],
             entry_date_text=values["entry_date"], entry_time_text=values["entry_time"],
@@ -2579,41 +3199,86 @@ class NotarialRegisterTab(QFrame):
             competent_evidence=values["competent_evidence"],
             witnesses=values["witnesses"], fee_text=values["fee"],
             fee_basis=values["fee_basis"], place=values["place"],
-            appointment_id=appointment_id,
-            remarks=values["remarks"], now=self.app.clock())
+            appointment_id=self.appointment_choices.get(values["appointment"]),
+            remarks=values["remarks"])
+
+    @staticmethod
+    def citation(entry: dict) -> str:
+        return ("Doc. No. " + str(entry["doc_no"]) + ", Page No. " + str(entry["page_no"])
+                + ", Book No. " + entry["book_no"] + ", Series of "
+                + str(entry["series_year"]))
+
+    def save_entry(self) -> None:
+        # Blank required fields and every rule (Roman numeral Book No., an
+        # unused Doc. No., identity, fee, linked appointment) are checked
+        # before the lawyer is asked to make the entry permanent; the manager
+        # checks everything again when saving.
+        book_no = self.form.value("book_no")
+        if book_no.strip() and self.app.run_action(notarial_register_manager.check_book_no,
+                                                   book_no) is None:
+            # Checked first: a suggested Doc. No. is left blank while the Book No.
+            # is not valid, and "Doc. No. is required" would hide the real problem.
+            self.form.focus_field("book_no")
+            return
+        if not self.app.check_required(self.form):
+            return                                   # warning shown; form kept as typed
+        details = self._entry_values()
+        entry = self.app.run_action(notarial_register_manager.check_entry,
+                                    self.app.connection, now=self.app.clock(), **details)
+        if entry is None:
+            return                                   # warning shown; form kept as typed
+        # Only what identifies the permanent entry: its citation and its time.
+        summary = (self.citation(entry) + "\n"
+                   + "Entry date and time: " + entry["entry_date"] + ", "
+                   + entry["entry_time"])
+        if not confirm(self.app, "Save notarial register entry",
+                       summary + "\n\n" + self.PERMANENT_WARNING, "Save Permanent Entry",
+                       "Go Back", warning=True):
+            self.app.set_status("Register entry not saved. Nothing was saved.")
+            return
+
+        entry = self.app.run_action(notarial_register_manager.create_entry,
+                                    self.app.connection, now=self.app.clock(), **details)
         if entry is None:
             return                                   # warning shown; form kept as typed
 
-        citation = ("Doc. No. " + str(entry["doc_no"]) + ", Page No. "
-                    + str(entry["page_no"]) + ", Book No. " + entry["book_no"]
-                    + ", Series of " + str(entry["series_year"]))
+        citation = self.citation(entry)
         self.app.set_status("Notarial register entry saved: " + citation + ".")
         # Ready for the next entry; the Book and Series in use are kept.
-        self.clear_form(keep_book=True)
+        self._reset_form(keep_book=True)
         self.search_entry.setText("")                # so the new entry is listed
         self.book_filter_entry.setText("")
         self.series_filter_entry.setText("")
-        self.selected_id = entry["entry_id"]
+        self.selected_id = None                      # nothing is selected afterwards
+        self.table.clear_selection()
         self._load_table()
         self._show_details()
-        show_info(self.app, "Register entry saved",
-                  "The notarial register entry has been saved successfully. It is "
-                  "permanent and cannot be edited or deleted.\n\n" + citation + "\n"
-                  + entry["entry_date"] + ", " + entry["entry_time"] + " · "
-                  + entry["notarial_act"] + "\n" + entry["document_title"] + "\n"
-                  + entry["principal_names"] + "\nFee: " + format_pesos(entry["fee_centavos"])
-                  + " (" + (entry["fee_basis"] or self.NOT_RECORDED) + ")"
-                  + "\nAppointment: " + (entry["appointment_reference"] or "None"))
+        show_success(self.app, "Notarial register entry saved successfully.")
 
-    def clear_form(self, keep_book: bool = False) -> None:
-        """Empty the form. keep_book keeps Book No. and Series for the next entry."""
+    def clear_form(self) -> None:
+        """The Clear button: start again with an empty form (asks first if
+        anything typed would be lost). The next entry gets its own time."""
+        if self.form.is_dirty() and not ask_discard_changes(self.app,
+                                                            "the New Register Entry form"):
+            return
+        self._reset_form()
+
+    def _reset_form(self, keep_book: bool = False) -> None:
+        """Empty the form for a new entry. keep_book keeps Book No. and Series."""
         kept = {key: self.form.value(key) for key in ("book_no", "series")}
-        self.form.clear()
-        if keep_book:
-            self.form.set(kept)
-        self.personally_known_check.setChecked(False)
-        self.form.set_value("appointment", self.NO_LINK)
-        self.appointment_filter.clear()
+        self._filling = True
+        try:
+            self.form.clear()
+            if keep_book:
+                self.form.set(kept)
+            self.personally_known_check.setChecked(False)
+            self.form.set_value("appointment", self.NO_LINK)
+            self.appointment_filter.clear()
+        finally:
+            self._filling = False
+        self.started_at = None                       # a new entry, a new time
+        self.doc_no_follows = False
+        self.form.mark_clean()
 
 
 class AppointmentManagementPage(Page):
@@ -2775,6 +3440,11 @@ class TransactionManagementPage(Page):
         columns.addLayout(right, 1)
 
         self._show_summary()
+        self.form.mark_clean()
+
+    def unsaved_description(self) -> str | None:
+        """Where there are unsaved changes, or None (see SchedrynApp.closeEvent)."""
+        return "the Record Payment form" if self.form.is_dirty() else None
 
     # --- loading -----------------------------------------------------------
 
@@ -2928,13 +3598,16 @@ class TransactionManagementPage(Page):
         if not self.app.check_required(self.form):
             return                                   # warning shown; form kept as typed
         values = self.form.get()
-        # Read the amount the same way the manager will, to show it exactly in
-        # the confirmation; the manager checks everything again when saving.
-        amount = self.app.run_action(validators.validate_money_centavos,
-                                     values["amount"], "Payment amount")
-        if amount is None:
+        # Every payment rule (the amount, the method, the notes, a cancelled or
+        # fully paid appointment, nothing above the balance) is checked before
+        # the lawyer is asked; the manager checks everything again when saving.
+        checked = self.app.run_action(transaction_manager.check_payment,
+                                      self.app.connection, self.selected_id,
+                                      values["amount"], values["method"], values["notes"])
+        if checked is None:
             self.form.focus_field("amount")
             return
+        amount = checked["amount_centavos"]
         # The number this payment will get. The manager generates it again
         # inside its locked write and saves only if it is this same number, so
         # the number confirmed here is exactly the number saved.
@@ -2946,15 +3619,11 @@ class TransactionManagementPage(Page):
         while True:
             summary = self.summary
             if not ask_yes_no(self.app, "Record payment",
-                              note + "Record this payment?\n\n"
-                              "Appointment: " + summary["appointment_reference"] + " · "
-                              + summary["client_name"] + "\n"
+                              note + "Record this payment for "
+                              + summary["appointment_reference"] + "?\n\n"
                               "Amount: " + format_pesos(amount) + "\n"
-                              "Method: " + values["method"] + "\n"
                               "OR number: " + or_number + " (assigned automatically)\n\n"
-                              "Balance before this payment: "
-                              + format_pesos(summary["balance_centavos"])
-                              + "\n\nA saved payment cannot be edited or deleted."):
+                              "A saved payment cannot be edited or deleted."):
                 self.app.set_status("Payment not recorded. Nothing was saved.")
                 return
             result = self.app.run_action(self._save_payment, values, or_number)
@@ -2971,29 +3640,19 @@ class TransactionManagementPage(Page):
             self._load_history()
             if not self._show_summary():
                 return                               # error shown by _show_summary
-        for key in ("amount", "notes"):              # the method is kept for the next one
-            self.form.set_value(key, "")
+        self.form.clear()                            # ready for the next payment
+        self.form.mark_clean()
         self.search_entry.setText("")                # so the new payment is listed
         self.date_filter_entry.setText("")
         self._show_summary()
-        self._load_history()
-        self.table.select_id(payment["transaction_id"])
+        self._load_history()                         # listed, not selected
 
         paid = format_pesos(payment["amount_centavos"])
         self.app.set_status("Payment " + payment["receipt_number"] + " of " + paid
                             + " recorded for " + payment["appointment_reference"] + ".")
-        lines = ["Payment recorded successfully for " + payment["appointment_reference"]
-                 + " (" + payment["client_name"] + ").", "",
-                 "OR number: " + payment["receipt_number"],
-                 "Amount: " + paid,
-                 "Method: " + payment["payment_method"],
-                 "Date: " + payment["payment_date"][:16]]
-        if self.summary is not None:
-            lines += ["",
-                      "Total paid: " + format_pesos(self.summary["total_paid_centavos"]),
-                      "Balance: " + format_pesos(self.summary["balance_centavos"]),
-                      "Payment status: " + self.summary["payment_status"]]
-        show_info(self.app, "Payment recorded", "\n".join(lines))
+        # The OR number, amount and new balance are in the status bar, the
+        # Payment History and the Payment Summary; the message is kept short.
+        show_success(self.app, "Payment recorded successfully.")
 
     def _save_payment(self, values: dict[str, str],
                       or_number: str) -> dict | transaction_manager.OrNumberChanged:
@@ -3008,8 +3667,13 @@ class TransactionManagementPage(Page):
             return changed
 
     def clear_form(self) -> None:
-        """Clear the payment fields; the chosen appointment stays."""
+        """The Clear button: empty the payment fields (asks first if anything
+        typed would be lost); the chosen appointment stays."""
+        if self.form.is_dirty() and not ask_discard_changes(self.app,
+                                                            "the Record Payment form"):
+            return
         self.form.clear()
+        self.form.mark_clean()
 
 
 # (name used by show_page, page class) in sidebar order.
@@ -3287,11 +3951,30 @@ class SchedrynApp(QMainWindow):
         """The Exit button: closing asks first (Schedryn.md 3.7)."""
         self.close()
 
+    def unsaved_forms(self) -> list[str]:
+        """Every form holding changes that have not been saved (for Exit)."""
+        management = self.pages["appointments"]
+        forms = (management.appointments, management.clients, management.services,
+                 management.notarial, self.pages["transactions"])
+        return [where for where in (form.unsaved_description() for form in forms) if where]
+
     def closeEvent(self, event: QCloseEvent) -> None:
-        """Exit and the window's close button both ask first; main.py then
-        closes the database connection."""
+        """Exit and the window's close button both ask first (once): about
+        unsaved changes if there are any, otherwise whether to exit. main.py
+        then closes the database connection."""
         if not self._exit_confirmed:
-            if not ask_yes_no(self, "Exit Schedryn", "Do you want to exit Schedryn?"):
+            unsaved = self.unsaved_forms()
+            if unsaved:
+                leave = ask_yes_no(self, "Exit Schedryn",
+                                   "You have changes that have not been saved in:\n\n"
+                                   + "\n".join("• " + where for where in unsaved)
+                                   + "\n\nExit anyway? These changes will be lost.",
+                                   warning=True, yes_text="Discard Changes and Exit",
+                                   no_text="Keep Editing", destructive=True)
+            else:
+                leave = ask_yes_no(self, "Exit Schedryn", "Do you want to exit Schedryn?",
+                                   yes_text="Exit", no_text="Stay")
+            if not leave:
                 event.ignore()
                 return
             self._exit_confirmed = True

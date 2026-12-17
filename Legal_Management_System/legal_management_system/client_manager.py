@@ -4,8 +4,15 @@ client_manager.py - Client records: list and search, view, add, update.
 Every function takes an open database connection (from database.connect())
 as its first argument and returns plain dictionaries with the column names of
 the clients table:
-    client_id, name, client_type, contact, email, address
+    client_id, name, client_type, contact, email, address, created_at
 A blank e-mail or address is stored as NULL and returned as None.
+created_at is when the client was added (database.TIMESTAMP_FORMAT, local
+time); an update never changes it. Clients added before Schedryn recorded it
+(schema 1 and 2) have None.
+
+check_client() checks typed details without saving anything, so the screen
+can show the cleaned details in its confirmation before the lawyer saves;
+add_client() and update_client() check them again when saving.
 
 Invalid input or a missing client raises ValueError with a message for the
 user. Database problems (sqlite3.Error) are passed on unchanged.
@@ -26,6 +33,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from datetime import datetime
 
 import database
 import validators
@@ -41,7 +49,9 @@ NAME_PUNCTUATION = ".,-'’&()/"
 # Landline digits after removing separators and turning +63 into 0.
 _LANDLINE_PATTERN = re.compile(r"02[0-9]{8}|0[3-8][0-9]{8}")
 
-_CLIENT_COLUMNS = "client_id, name, client_type, contact, email, address"
+_CLIENT_TYPE_MESSAGE = "Please choose a client type from the approved list."
+
+_CLIENT_COLUMNS = "client_id, name, client_type, contact, email, address, created_at"
 
 
 # ---------------------------------------------------------------------------
@@ -77,26 +87,40 @@ def get_client(connection: sqlite3.Connection, client_id: int) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Saving
+# Checking and saving
 # ---------------------------------------------------------------------------
 
+def check_client(name: str, client_type: str, contact: str, email: str = "",
+                 address: str = "") -> dict:
+    """
+    Check typed client details without saving. Returns them cleaned, exactly
+    as they would be saved (name, client_type, contact, email, address; a
+    blank e-mail or address is None). Raises ValueError like add_client().
+    """
+    keys = ("name", "client_type", "contact", "email", "address")
+    return dict(zip(keys, _check_details(name, client_type, contact, email, address)))
+
+
 def add_client(connection: sqlite3.Connection, name: str, client_type: str,
-               contact: str, email: str = "", address: str = "") -> dict:
-    """Check the details and save a new client. Returns it."""
+               contact: str, email: str = "", address: str = "",
+               now: datetime | None = None) -> dict:
+    """Check the details and save a new client. Returns it.
+    'now' (default: the current local time) becomes created_at."""
     details = _check_details(name, client_type, contact, email, address)
     with database.write_transaction(connection):
         cursor = _run_save(
             connection,
-            "INSERT INTO clients (name, client_type, contact, email, address) "
-            "VALUES (?, ?, ?, ?, ?)",
-            details)
+            "INSERT INTO clients (name, client_type, contact, email, address, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            details + (database.timestamp(now),))
     return get_client(connection, cursor.lastrowid)
 
 
 def update_client(connection: sqlite3.Connection, client_id: int, name: str,
                   client_type: str, contact: str, email: str = "",
                   address: str = "") -> dict:
-    """Replace all of a client's details. Returns the updated client."""
+    """Replace all of a client's details (created_at is kept). Returns the
+    updated client."""
     details = _check_details(name, client_type, contact, email, address)
     with database.write_transaction(connection):
         get_client(connection, client_id)              # must exist
@@ -117,11 +141,13 @@ def _check_details(name: str, client_type: str, contact: str, email: str,
     """Check the typed details; return them cleaned, in column order."""
     name = _check_name(name)
 
-    # The approved client types are enforced by the database itself (see
-    # database.py); _run_save turns a refusal into a ValueError.
+    # The database also enforces the approved client types (see database.py);
+    # checking here lets check_client() refuse one before anything is saved.
     client_type = client_type.strip()
     if client_type == "":
         raise ValueError("Client type is required.")
+    if client_type not in database.CLIENT_TYPES:
+        raise ValueError(_CLIENT_TYPE_MESSAGE)
 
     contact = _check_contact(contact)
     email = validators.validate_email(email) or None
@@ -192,5 +218,5 @@ def _run_save(connection: sqlite3.Connection, sql: str,
         return connection.execute(sql, parameters)
     except sqlite3.IntegrityError as error:
         if str(error).startswith("CHECK constraint failed: client_type"):
-            raise ValueError("Please choose a client type from the approved list.") from error
+            raise ValueError(_CLIENT_TYPE_MESSAGE) from error
         raise

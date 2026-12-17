@@ -13,8 +13,11 @@ import service_manager
 NOW = datetime(2026, 12, 2, 15, 0)          # entries are recorded at this moment
 BOOKING_TIME = datetime(2026, 12, 1, 7, 0)  # appointments are booked at this moment
 
-ACTS = ["Acknowledgment", "Jurat", "Oath / Affirmation", "Signature Witnessing",
-        "Copy Certification", "Other"]
+# The acts a new entry may record (the drop-down list), written out on purpose.
+ACTS = ["Acknowledgment", "Jurat"]
+# Acts earlier versions offered: no longer accepted for a new entry, but
+# entries already saved with them are kept exactly as they are.
+RETIRED_ACTS = ["Oath / Affirmation", "Signature Witnessing", "Copy Certification", "Other"]
 
 ENTRY_KEYS = {
     "entry_id", "book_no", "page_no", "doc_no", "series_year", "entry_date",
@@ -125,7 +128,8 @@ class CreateEntryTests(NotarialTestCase):
             "principal_names", "principal_addresses", "fee_text", "place"]})
 
     def test_text_length_limits(self):
-        limits = {"book_no": 20, "document_title": 200, "principal_names": 500,
+        # Book No. is limited by the Roman numeral rule instead (see NumberTests).
+        limits = {"document_title": 200, "principal_names": 500,
                   "principal_addresses": 500, "competent_evidence": 300,
                   "witnesses": 300, "place": 200, "remarks": 500}
         for field, limit in limits.items():
@@ -138,21 +142,22 @@ class CreateEntryTests(NotarialTestCase):
 
 class ActTests(NotarialTestCase):
 
-    def test_all_six_acts_are_accepted(self):
+    def test_acknowledgment_and_jurat_are_accepted(self):
+        self.assertEqual(list(database.NOTARIAL_ACT_CHOICES), ACTS)
         for act in ACTS:
             with self.subTest(act):
-                remarks = "Certificate of residency" if act == "Other" else ""
-                self.assertEqual(self.add_numbered(notarial_act=act, remarks=remarks)
-                                 ["notarial_act"], act)
-        self.assertEqual(self.count(), 6)
+                self.assertEqual(self.add_numbered(notarial_act=act)["notarial_act"], act)
+        self.assertEqual(self.count(), 2)
 
-    def test_other_needs_remarks(self):
-        self.assert_rejected({
-            "no remarks": {"notarial_act": "Other", "remarks": ""},
-            "blank remarks": {"notarial_act": "Other", "remarks": "    "},
-        })
-        entry = self.add(notarial_act="Other", remarks="Certificate of residency")
-        self.assertEqual(entry["remarks"], "Certificate of residency")
+    def test_retired_acts_are_refused_for_new_entries(self):
+        # Refused even with remarks given (which 'Other' used to need).
+        cases = {act: {"notarial_act": act, "remarks": "Certificate of residency"}
+                 for act in RETIRED_ACTS}
+        self.assert_rejected(cases)
+        with self.assertRaises(ValueError) as caught:
+            self.add(notarial_act="Oath / Affirmation")
+        self.assertEqual(str(caught.exception), "Please choose a notarial act from the "
+                                                "approved list (Acknowledgment or Jurat).")
 
     def test_unapproved_acts_are_rejected(self):
         self.assert_rejected({
@@ -161,6 +166,55 @@ class ActTests(NotarialTestCase):
             "not on the list": {"notarial_act": "Affidavit"},
             "lower-case other": {"notarial_act": "other", "remarks": "Something"},
         })
+
+
+class HistoricalEntryTests(NotarialTestCase):
+    """Entries saved by an earlier version with an act no longer offered stay
+    exactly as they were, and can still be read."""
+
+    def save_as_earlier_version(self, act, doc_no):
+        """Insert a row the way an earlier version saved it (straight into the
+        table, so the manager's present-day act check is not involved)."""
+        with database.write_transaction(self.connection):
+            return self.connection.execute(
+                "INSERT INTO notarial_register (book_no, page_no, doc_no, series_year, "
+                "entry_date, entry_time, notarial_act, document_title, principal_names, "
+                "principal_addresses, personally_known, competent_evidence, witnesses, "
+                "fee_centavos, fee_basis, place, appointment_id, remarks) "
+                "VALUES ('IX', 2, ?, 2025, '2025-06-10', '09:15', ?, 'Old document', "
+                "'Lito Santos', 'Davao City', 1, NULL, NULL, 25000, 'Regular', "
+                "'Mati City', NULL, ?)",
+                (doc_no, act, "Certificate of residency" if act == "Other" else None)
+            ).lastrowid
+
+    def all_rows(self):
+        return [tuple(row) for row in self.connection.execute(
+            "SELECT * FROM notarial_register ORDER BY entry_id")]
+
+    def test_older_entries_stay_intact_and_readable(self):
+        ids = {act: self.save_as_earlier_version(act, number)
+               for number, act in enumerate(RETIRED_ACTS, start=1)}
+        before = self.all_rows()
+
+        # Start the program again (init_db on the same file), then save new entries.
+        db_path = self.connection.execute("PRAGMA database_list").fetchone()["file"]
+        database.init_db(db_path)
+        self.assertEqual(database.get_schema_version(self.connection), database.SCHEMA_VERSION)
+        for act in ACTS:
+            self.add_numbered(notarial_act=act)
+        with self.assertRaises(ValueError):
+            self.add_numbered(notarial_act="Copy Certification")
+
+        self.assertEqual(self.all_rows()[:len(before)], before)          # unchanged
+        self.assertEqual(self.count(), len(RETIRED_ACTS) + len(ACTS))
+        for act, entry_id in ids.items():
+            with self.subTest(act):
+                entry = register.get_entry(self.connection, entry_id)
+                self.assertEqual(entry["notarial_act"], act)
+                self.assertEqual(entry["entry_date"], "2025-06-10")
+        listed = [e["notarial_act"] for e in register.list_entries(self.connection)]
+        for act in RETIRED_ACTS + ACTS:
+            self.assertIn(act, listed)
 
 
 class NumberTests(NotarialTestCase):
@@ -177,10 +231,59 @@ class NumberTests(NotarialTestCase):
         cases["series after 9999"] = {"series_year_text": "10000"}
         self.assert_rejected(cases)
 
-    def test_book_numbers_can_be_numeric_or_roman(self):
-        for book in ["12", "XII", "Book 3"]:
+    def test_valid_roman_numeral_books_are_accepted(self):
+        for book in ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XII",
+                     "XIV", "XL", "XC", "CD", "CM", "MMXXVI", "MMMCMXCIX",
+                     "MMMDCCCLXXXVIII"]:                 # the longest: 15 letters
             with self.subTest(book):
                 self.assertEqual(self.add_numbered(book_no=book)["book_no"], book)
+
+    def test_arabic_numerals_are_refused(self):
+        for book in ["1", "2", "3", "12", "Book 3", "X1", "\u0661"]:
+            with self.subTest(book):
+                with self.assertRaises(ValueError) as caught:
+                    self.add_numbered(book_no=book)
+                self.assertEqual(str(caught.exception),
+                                 "Book No. must be written in Roman numerals, not digits "
+                                 "(for example I, II, III instead of 1, 2, 3).")
+        self.assertEqual(self.count(), 0)
+
+    def test_invalid_roman_numerals_are_refused(self):
+        # The whole numeral is checked, not only its letters.
+        for book in ["IIII", "IC", "IL", "VX", "VV", "XXXX", "LL", "DD", "MMMM", "IIV",
+                     "XM", "IM", "VL", "ABC", "I I", "IX.", "\u216b"]:
+            with self.subTest(book):
+                with self.assertRaises(ValueError) as caught:
+                    self.add_numbered(book_no=book)
+                self.assertEqual(str(caught.exception),
+                                 "Book No. \"" + book + "\" is not a valid Roman numeral. "
+                                 "Please use a Roman numeral in capital letters, for "
+                                 "example I, II, III, IV or IX.")
+        self.assertEqual(self.count(), 0)
+
+    def test_small_letters_are_refused(self):
+        for book, capitals in [("iv", "IV"), ("xii", "XII"), ("Xii", "XII")]:
+            with self.subTest(book):
+                with self.assertRaises(ValueError) as caught:
+                    self.add_numbered(book_no=book)
+                self.assertEqual(str(caught.exception),
+                                 "Book No. must be written in capital letters (for example "
+                                 + capitals + ", not " + book + ").")
+        self.assertEqual(self.count(), 0)
+
+    def test_blank_book_is_refused(self):
+        for book in ["", "   "]:
+            with self.subTest(repr(book)):
+                with self.assertRaises(ValueError) as caught:
+                    self.add_numbered(book_no=book)
+                self.assertEqual(str(caught.exception),
+                                 "Book No. is required. Use Roman numerals (e.g., I, II, III).")
+        self.assertEqual(self.count(), 0)
+
+    def test_check_book_no_on_its_own(self):
+        self.assertEqual(register.check_book_no("  XIV "), "XIV")
+        with self.assertRaises(ValueError):
+            register.check_book_no("14")
 
 
 class DateAndTimeTests(NotarialTestCase):
@@ -301,12 +404,13 @@ class DocNumberTests(NotarialTestCase):
         for number in ["1", "2", "5"]:
             self.add(book_no="XII", doc_no_text=number)
         self.assertEqual(suggest(self.connection, "XII", "2026"), 6)
-        self.assertEqual(suggest(self.connection, "  xii ", "2026"), 6)    # case ignored
+        self.assertEqual(suggest(self.connection, "  XII ", "2026"), 6)    # spaces ignored
         self.assertEqual(suggest(self.connection, "XIII", "2026"), 1)      # another Book
         self.assertEqual(suggest(self.connection, "XII", "2025"), 1)       # another Series
 
     def test_suggestion_input_is_checked(self):
-        for book_no, series in [("", "2026"), ("x" * 21, "2026"), ("XII", "abc"), ("XII", "")]:
+        for book_no, series in [("", "2026"), ("x" * 21, "2026"), ("XII", "abc"), ("XII", ""),
+                                ("12", "2026"), ("xii", "2026"), ("IIII", "2026")]:
             with self.subTest(book_no=book_no, series=series):
                 with self.assertRaises(ValueError):
                     register.suggest_next_doc_no(self.connection, book_no, series)
@@ -458,6 +562,48 @@ class DatabaseErrorTests(NotarialTestCase):
         with self.assertRaises(sqlite3.Error):
             self.add()
 
+
+class CheckEntryTests(NotarialTestCase):
+    """check_entry: the same checks as create_entry, without saving."""
+
+    def test_returns_the_entry_as_it_would_be_saved(self):
+        entry = register.check_entry(self.connection, **self.details(book_no=" XII "))
+        self.assertEqual((entry["book_no"], entry["series_year"], entry["page_no"],
+                          entry["doc_no"], entry["entry_date"], entry["entry_time"],
+                          entry["fee_centavos"]),
+                         ("XII", 2026, 3, 41, "2026-12-02", "10:00", 30000))
+        self.assertIsNone(entry["appointment_reference"])
+        self.assertEqual(self.count(), 0)
+        self.assertFalse(self.connection.in_transaction)
+
+    def test_refuses_what_saving_refuses(self):
+        self.add(doc_no_text="41")
+        cases = {"used Doc. No.": {},
+                 "Arabic Book No.": {"book_no": "12", "doc_no_text": "42"},
+                 "invalid numeral": {"book_no": "IC", "doc_no_text": "42"},
+                 "page not whole": {"page_no_text": "2.5", "doc_no_text": "42"},
+                 "retired act": {"notarial_act": "Copy Certification", "doc_no_text": "42"}}
+        for label, changes in cases.items():
+            with self.subTest(label):
+                with self.assertRaises(ValueError) as checked:
+                    register.check_entry(self.connection, **self.details(**changes))
+                with self.assertRaises(ValueError) as saved:
+                    self.add(**changes)
+                self.assertEqual(str(checked.exception), str(saved.exception))
+        self.assertEqual(self.count(), 1)
+
+    def test_an_older_lower_case_book_still_counts_for_numbering(self):
+        with database.write_transaction(self.connection):
+            self.connection.execute(
+                "INSERT INTO notarial_register (book_no, page_no, doc_no, series_year, "
+                "entry_date, entry_time, notarial_act, document_title, principal_names, "
+                "principal_addresses, personally_known, fee_centavos, fee_basis, place) "
+                "VALUES ('xii', 1, 7, 2026, '2026-06-10', '09:15', 'Jurat', 'Old', "
+                "'Lito Santos', 'Davao City', 1, 25000, 'Regular', 'Mati City')")
+        self.assertEqual(register.suggest_next_doc_no(self.connection, "XII", "2026"), 8)
+        with self.assertRaises(ValueError) as caught:
+            self.add(book_no="XII", doc_no_text="7")
+        self.assertIn("already used", str(caught.exception))
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,6 +24,14 @@ Rules (Schedryn.md sections 1.3 and 1.7, plus the approved decisions):
   Completed and Cancelled are final. An appointment with a recorded payment or
   a notarial register entry cannot be cancelled.
 - Appointments are never deleted.
+- created_at is when the appointment was booked (database.TIMESTAMP_FORMAT,
+  local time), kept apart from appointment_date/start_time (when it takes
+  place). Rescheduling and status changes never change it. Appointments
+  booked before Schedryn recorded it (schema 1 and 2) have None.
+
+check_booking(), check_reschedule() and check_status_change() check a change
+without saving anything, so the screen can ask the lawyer to confirm it
+first; the saving functions check everything again inside their locked write.
 """
 
 from __future__ import annotations
@@ -67,6 +75,14 @@ LEGAL_MATTER_CHOICES: tuple[str, ...] = (
 # Statuses that keep a time slot taken and that can still be rescheduled.
 _ACTIVE_STATUSES = ("Pending", "Confirmed")
 
+# New status -> the statuses it may be reached from. Completed and Cancelled
+# are final: nothing leads away from them.
+_STATUS_CHANGES: dict[str, tuple[str, ...]] = {
+    "Confirmed": ("Pending",),
+    "Completed": ("Confirmed",),
+    "Cancelled": _ACTIVE_STATUSES,
+}
+
 _MINUTES_PER_DAY = 24 * 60
 
 # H:MM or HH:MM, 24-hour, ASCII digits only.
@@ -75,7 +91,7 @@ _TIME_PATTERN = re.compile(r"([01]?[0-9]|2[0-3]):([0-5][0-9])")
 _SELECT_APPOINTMENTS = (
     "SELECT a.appointment_id, a.appointment_reference, a.client_id, a.service_id, "
     "a.appointment_date, a.start_time, a.end_time, a.fee_centavos, a.duration_min, "
-    "a.status, a.legal_matter, a.adverse_party, a.conflict_check, "
+    "a.status, a.legal_matter, a.adverse_party, a.conflict_check, a.created_at, "
     "c.name AS client_name, s.name AS service_name "
     "FROM appointments AS a "
     "JOIN clients AS c ON c.client_id = a.client_id "
@@ -172,6 +188,26 @@ def find_conflicts(connection: sqlite3.Connection, client_id: int,
 # Booking and rescheduling
 # ---------------------------------------------------------------------------
 
+def check_booking(connection: sqlite3.Connection, client_id: int, service_id: int,
+                  legal_matter: str, adverse_party: str, date_text: str,
+                  start_time_text: str, now: datetime | None = None) -> dict:
+    """
+    Check a booking without saving it. Returns what would be booked:
+    client_name, service_name, legal_matter, adverse_party (None if blank),
+    appointment_date, start_time, end_time, fee_centavos and duration_min.
+    Raises ValueError like create_appointment(). The conflict-of-interest
+    check is not made here: find_conflicts() gives it, so the lawyer can be
+    asked about it.
+    """
+    if now is None:
+        now = datetime.now()
+    legal_matter = _check_legal_matter(legal_matter)
+    adverse_party = _check_adverse_party(adverse_party)
+    appointment_date, start = _check_date_and_time(date_text, start_time_text, now)
+    return _check_booking(connection, client_id, service_id, legal_matter, adverse_party,
+                          appointment_date, start, None)
+
+
 def create_appointment(connection: sqlite3.Connection, client_id: int, service_id: int,
                        legal_matter: str, adverse_party: str, date_text: str,
                        start_time_text: str, conflict_acknowledged: bool = False,
@@ -183,7 +219,7 @@ def create_appointment(connection: sqlite3.Connection, client_id: int, service_i
     warning and chosen to continue (conflict_acknowledged=True); the check is
     then saved as 'Acknowledged', otherwise as 'Clear'.
     'now' is the current date and time (for tests); it decides which dates and
-    times are in the past and the booking date in the reference.
+    times are in the past, the booking date in the reference, and created_at.
     """
     if now is None:
         now = datetime.now()
@@ -194,29 +230,33 @@ def create_appointment(connection: sqlite3.Connection, client_id: int, service_i
     with database.write_transaction(connection):
         # Everything below is checked inside the write lock, so the slot,
         # the reference number and the conflict check cannot change before saving.
-        client_manager.get_client(connection, client_id)          # must exist
-        service = service_manager.get_service(connection, service_id)
-        if service["status"] != "Active":
-            raise ValueError("The service \"" + service["name"] + "\" is inactive "
-                             "and cannot be booked.")
-
-        conflicts = find_conflicts(connection, client_id, adverse_party or "")
-        if conflicts and not conflict_acknowledged:
-            raise ValueError("Possible conflict of interest: " + " ".join(conflicts)
-                             + " The lawyer must acknowledge it before booking.")
-        conflict_check = "Acknowledged" if conflicts else "Clear"
-
-        start_time, end_time = _schedule(start, service["duration_min"])
-        _check_slot_is_free(connection, appointment_date, start_time, end_time)
+        booking = _check_booking(connection, client_id, service_id, legal_matter,
+                                 adverse_party, appointment_date, start,
+                                 conflict_acknowledged)
         cursor = connection.execute(
             "INSERT INTO appointments (appointment_reference, client_id, service_id, "
             "appointment_date, start_time, end_time, fee_centavos, duration_min, "
-            "status, legal_matter, adverse_party, conflict_check) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, ?)",
+            "status, legal_matter, adverse_party, conflict_check, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, ?, ?)",
             (_next_reference(connection, now), client_id, service_id,
-             appointment_date, start_time, end_time, service["price_centavos"],
-             service["duration_min"], legal_matter, adverse_party, conflict_check))
+             appointment_date, booking["start_time"], booking["end_time"],
+             booking["fee_centavos"], booking["duration_min"], legal_matter,
+             adverse_party, booking["conflict_check"], database.timestamp(now)))
     return get_appointment(connection, cursor.lastrowid)
+
+
+def check_reschedule(connection: sqlite3.Connection, appointment_id: int,
+                     date_text: str, start_time_text: str,
+                     now: datetime | None = None) -> dict:
+    """
+    Check a new date and start time without saving. Returns the appointment
+    as it is now, plus new_date, new_start_time and new_end_time. Raises
+    ValueError like reschedule_appointment().
+    """
+    if now is None:
+        now = datetime.now()
+    appointment_date, start = _check_date_and_time(date_text, start_time_text, now)
+    return _check_reschedule(connection, appointment_id, appointment_date, start)
 
 
 def reschedule_appointment(connection: sqlite3.Connection, appointment_id: int,
@@ -225,24 +265,19 @@ def reschedule_appointment(connection: sqlite3.Connection, appointment_id: int,
     """
     Move a Pending or Confirmed appointment to a new date and start time.
     The end time is recalculated from the appointment's own duration
-    snapshot; the status, reference and fee are kept.
+    snapshot; the status, reference, fee and created_at are kept.
     """
     if now is None:
         now = datetime.now()
     appointment_date, start = _check_date_and_time(date_text, start_time_text, now)
 
     with database.write_transaction(connection):
-        appointment = get_appointment(connection, appointment_id)
-        if appointment["status"] not in _ACTIVE_STATUSES:
-            raise ValueError("Only Pending or Confirmed appointments can be rescheduled "
-                             "(this one is " + appointment["status"] + ").")
-        start_time, end_time = _schedule(start, appointment["duration_min"])
-        _check_slot_is_free(connection, appointment_date, start_time, end_time,
-                            appointment_id)
+        moved = _check_reschedule(connection, appointment_id, appointment_date, start)
         connection.execute(
             "UPDATE appointments SET appointment_date = ?, start_time = ?, end_time = ? "
             "WHERE appointment_id = ?",
-            (appointment_date, start_time, end_time, appointment_id))
+            (moved["new_date"], moved["new_start_time"], moved["new_end_time"],
+             appointment_id))
     return get_appointment(connection, appointment_id)
 
 
@@ -250,14 +285,35 @@ def reschedule_appointment(connection: sqlite3.Connection, appointment_id: int,
 # Status changes
 # ---------------------------------------------------------------------------
 
+def check_status_change(connection: sqlite3.Connection, appointment_id: int,
+                        new_status: str) -> dict:
+    """
+    Check that the appointment may be changed to new_status ('Confirmed',
+    'Completed' or 'Cancelled') without saving. Returns the appointment as it
+    is now; raises ValueError if the change is not allowed (for example a
+    final status, or a cancellation stopped by a payment).
+    """
+    if new_status not in _STATUS_CHANGES:
+        raise ValueError("An appointment cannot be changed to " + new_status + ".")
+    appointment = get_appointment(connection, appointment_id)
+    allowed_from = _STATUS_CHANGES[new_status]
+    if appointment["status"] not in allowed_from:
+        raise ValueError("Only " + " or ".join(allowed_from) + " appointments can be "
+                         "changed to " + new_status + " (this one is "
+                         + appointment["status"] + ").")
+    if new_status == "Cancelled":
+        _check_can_cancel(connection, appointment_id)
+    return appointment
+
+
 def confirm_appointment(connection: sqlite3.Connection, appointment_id: int) -> dict:
-    """Pending -> Confirmed."""
-    return _change_status(connection, appointment_id, ("Pending",), "Confirmed")
+    """Pending -> Confirmed. Never records a payment."""
+    return _change_status(connection, appointment_id, "Confirmed")
 
 
 def complete_appointment(connection: sqlite3.Connection, appointment_id: int) -> dict:
     """Confirmed -> Completed."""
-    return _change_status(connection, appointment_id, ("Confirmed",), "Completed")
+    return _change_status(connection, appointment_id, "Completed")
 
 
 def cancel_appointment(connection: sqlite3.Connection, appointment_id: int) -> dict:
@@ -265,7 +321,7 @@ def cancel_appointment(connection: sqlite3.Connection, appointment_id: int) -> d
     Pending or Confirmed -> Cancelled, which frees the time slot. Refused if
     the appointment has a recorded payment or a notarial register entry.
     """
-    return _change_status(connection, appointment_id, _ACTIVE_STATUSES, "Cancelled")
+    return _change_status(connection, appointment_id, "Cancelled")
 
 
 def cancellation_block_reason(connection: sqlite3.Connection,
@@ -291,18 +347,54 @@ def cancellation_block_reason(connection: sqlite3.Connection,
 # ---------------------------------------------------------------------------
 
 def _change_status(connection: sqlite3.Connection, appointment_id: int,
-                   allowed_from: tuple[str, ...], new_status: str) -> dict:
+                   new_status: str) -> dict:
     with database.write_transaction(connection):
-        appointment = get_appointment(connection, appointment_id)
-        if appointment["status"] not in allowed_from:
-            raise ValueError("Only " + " or ".join(allowed_from) + " appointments can be "
-                             "changed to " + new_status + " (this one is "
-                             + appointment["status"] + ").")
-        if new_status == "Cancelled":
-            _check_can_cancel(connection, appointment_id)
+        check_status_change(connection, appointment_id, new_status)
         connection.execute("UPDATE appointments SET status = ? WHERE appointment_id = ?",
                            (new_status, appointment_id))
     return get_appointment(connection, appointment_id)
+
+
+def _check_booking(connection: sqlite3.Connection, client_id: int, service_id: int,
+                   legal_matter: str, adverse_party: str | None, appointment_date: str,
+                   start: int, conflict_acknowledged: bool | None) -> dict:
+    """The checks of a booking that need the database (see check_booking).
+    conflict_acknowledged None: the conflict-of-interest check is left out."""
+    client = client_manager.get_client(connection, client_id)          # must exist
+    service = service_manager.get_service(connection, service_id)
+    if service["status"] != "Active":
+        raise ValueError("The service \"" + service["name"] + "\" is inactive "
+                         "and cannot be booked.")
+
+    conflict_check = None
+    if conflict_acknowledged is not None:
+        conflicts = find_conflicts(connection, client_id, adverse_party or "")
+        if conflicts and not conflict_acknowledged:
+            raise ValueError("Possible conflict of interest: " + " ".join(conflicts)
+                             + " The lawyer must acknowledge it before booking.")
+        conflict_check = "Acknowledged" if conflicts else "Clear"
+
+    start_time, end_time = _schedule(start, service["duration_min"])
+    _check_slot_is_free(connection, appointment_date, start_time, end_time)
+    return {"client_name": client["name"], "service_name": service["name"],
+            "legal_matter": legal_matter, "adverse_party": adverse_party,
+            "appointment_date": appointment_date, "start_time": start_time,
+            "end_time": end_time, "fee_centavos": service["price_centavos"],
+            "duration_min": service["duration_min"], "conflict_check": conflict_check}
+
+
+def _check_reschedule(connection: sqlite3.Connection, appointment_id: int,
+                      appointment_date: str, start: int) -> dict:
+    """The checks of a reschedule that need the database (see check_reschedule)."""
+    appointment = get_appointment(connection, appointment_id)
+    if appointment["status"] not in _ACTIVE_STATUSES:
+        raise ValueError("Only Pending or Confirmed appointments can be rescheduled "
+                         "(this one is " + appointment["status"] + ").")
+    start_time, end_time = _schedule(start, appointment["duration_min"])
+    _check_slot_is_free(connection, appointment_date, start_time, end_time,
+                        appointment_id)
+    return dict(appointment, new_date=appointment_date, new_start_time=start_time,
+                new_end_time=end_time)
 
 
 def _check_can_cancel(connection: sqlite3.Connection, appointment_id: int) -> None:

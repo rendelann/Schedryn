@@ -33,7 +33,11 @@ Rules (Schedryn.md sections 1.4 and 1.7, plus the approved decisions):
   OrNumberChanged (a ValueError) gives the number the payment would get now,
   so the screen can ask again.
 - Pending, Confirmed and Completed appointments can be paid; Cancelled cannot.
-- The payment date and time come from 'now'; there is no backdating.
+- The payment date and time come from 'now' (the computer's local time when
+  the payment is saved, database.TIMESTAMP_FORMAT); there is no backdating.
+- check_payment() makes every check of record_payment() except the OR number
+  without saving, so the screen can refuse a payment before asking the lawyer
+  to confirm it; record_payment() checks everything again inside its lock.
 - Payments cannot be edited, deleted, voided or refunded here.
 """
 
@@ -48,6 +52,8 @@ import database
 import validators
 
 NOTES_MAX_LENGTH = 500
+
+_METHOD_MESSAGE = "Please choose a payment method from the approved list."
 
 # Generated OR numbers: the prefix, then the number with at least this many
 # digits (OR-0001 ... OR-9999, then OR-10000 and so on).
@@ -211,6 +217,20 @@ def next_or_number(connection: sqlite3.Connection) -> str:
     return receipt_number
 
 
+def check_payment(connection: sqlite3.Connection, appointment_id: int,
+                  amount_text: str, payment_method: str, notes: str = "") -> dict:
+    """
+    Check a payment without saving it. Returns amount_centavos and
+    balance_centavos (the balance before this payment). Raises ValueError
+    like record_payment(): a blank or invalid amount or method, notes too
+    long, a missing or cancelled appointment, nothing left to pay, or an
+    amount above the remaining balance.
+    """
+    amount_centavos, _, _ = _check_input(amount_text, payment_method, notes)
+    balance = _check_can_pay(connection, appointment_id, amount_centavos)
+    return {"amount_centavos": amount_centavos, "balance_centavos": balance}
+
+
 def record_payment(connection: sqlite3.Connection, appointment_id: int,
                    amount_text: str, payment_method: str, notes: str = "",
                    now: datetime | None = None, *,
@@ -231,32 +251,16 @@ def record_payment(connection: sqlite3.Connection, appointment_id: int,
         now = datetime.now()
 
     # --- check everything that does not need the database -------------------
-    amount_centavos = validators.validate_money_centavos(amount_text, "Payment amount")
-    # The approved methods are enforced by the database itself (see
-    # database.py); _insert turns a refusal into a ValueError.
-    payment_method = payment_method.strip()
-    if payment_method == "":
-        raise ValueError("Payment method is required. Please choose how the client paid.")
-    notes = _check_notes(notes)
-    payment_date = now.strftime("%Y-%m-%d %H:%M:%S")
+    amount_centavos, payment_method, notes = _check_input(amount_text, payment_method,
+                                                          notes)
+    payment_date = database.timestamp(now)
 
     # --- recheck and save inside one locked write ---------------------------
     # BEGIN IMMEDIATE (in write_transaction) takes the write lock before any of
     # these checks, so another payment or a cancellation cannot change the
     # balance, the OR numbers or the appointment status before this one is saved.
     with database.write_transaction(connection):
-        appointment = appointment_manager.get_appointment(connection, appointment_id)
-        if appointment["status"] == "Cancelled":
-            raise ValueError("Appointment " + appointment["appointment_reference"]
-                             + " is cancelled and cannot receive payments.")
-        total_paid, _ = _paid_so_far(connection, appointment_id)
-        balance = appointment["fee_centavos"] - total_paid
-        if balance <= 0:
-            raise ValueError("Appointment " + appointment["appointment_reference"]
-                             + " is already fully paid.")
-        if amount_centavos > balance:
-            raise ValueError("The amount " + _pesos(amount_centavos) + " is more than the "
-                             "remaining balance of " + _pesos(balance) + ".")
+        _check_can_pay(connection, appointment_id, amount_centavos)
         # Chosen last, inside the lock: no other payment can take this number
         # before this one is committed.
         receipt_number = next_or_number(connection)
@@ -270,6 +274,38 @@ def record_payment(connection: sqlite3.Connection, appointment_id: int,
 # ---------------------------------------------------------------------------
 # Private helpers
 # ---------------------------------------------------------------------------
+
+def _check_input(amount_text: str, payment_method: str,
+                 notes: str) -> tuple[int, str, str | None]:
+    """Check what was typed; return (amount in centavos, method, notes)."""
+    amount_centavos = validators.validate_money_centavos(amount_text, "Payment amount")
+    # The database also enforces the approved methods (see database.py);
+    # checking here lets check_payment() refuse one before anything is saved.
+    payment_method = payment_method.strip()
+    if payment_method == "":
+        raise ValueError("Payment method is required. Please choose how the client paid.")
+    if payment_method not in database.PAYMENT_METHODS:
+        raise ValueError(_METHOD_MESSAGE)
+    return amount_centavos, payment_method, _check_notes(notes)
+
+
+def _check_can_pay(connection: sqlite3.Connection, appointment_id: int,
+                   amount_centavos: int) -> int:
+    """The appointment can receive this amount; returns its balance before it."""
+    appointment = appointment_manager.get_appointment(connection, appointment_id)
+    if appointment["status"] == "Cancelled":
+        raise ValueError("Appointment " + appointment["appointment_reference"]
+                         + " is cancelled and cannot receive payments.")
+    total_paid, _ = _paid_so_far(connection, appointment_id)
+    balance = appointment["fee_centavos"] - total_paid
+    if balance <= 0:
+        raise ValueError("Appointment " + appointment["appointment_reference"]
+                         + " is already fully paid.")
+    if amount_centavos > balance:
+        raise ValueError("The amount " + _pesos(amount_centavos) + " is more than the "
+                         "remaining balance of " + _pesos(balance) + ".")
+    return balance
+
 
 def _paid_so_far(connection: sqlite3.Connection, appointment_id: int) -> tuple[int, int]:
     """Return (total paid in centavos, number of payments) for an appointment."""
@@ -295,7 +331,7 @@ def _insert(connection: sqlite3.Connection, values: tuple) -> sqlite3.Cursor:
             "payment_method, payment_date, notes) VALUES (?, ?, ?, ?, ?, ?)", values)
     except sqlite3.IntegrityError as error:
         if str(error).startswith("CHECK constraint failed: payment_method"):
-            raise ValueError("Please choose a payment method from the approved list.") from error
+            raise ValueError(_METHOD_MESSAGE) from error
         raise
 
 

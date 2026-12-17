@@ -116,6 +116,35 @@ Every button follows the same path. The window never touches the database direct
                                       details written to data/error_log.txt
 ```
 
+**The order of every action that saves or changes something** (adding, saving changes,
+booking, rescheduling, a status change, a payment, a notarial entry):
+
+```text
+ 1. Read the form
+ 2. Required fields and formats ───────────── a problem? warning naming the field ─► STOP
+ 3. Business rules and the status change ──── checked by the manager's check_…()
+    (office hours, overlap, balance, Doc. No., function, which saves nothing;
+    Completed/Cancelled are final, …)           a problem? warning ─► STOP
+ 4. The time it happens is taken from the computer's clock (where one is recorded)
+ 5. Ordinary additions (Add Client, Add Service, Book Appointment): NO question;
+    go straight to 7. Everything else: ONE question that says what will happen,
+    with buttons that name the action ("Save Changes" / "Keep Editing", "Cancel
+    Appointment" / "Keep Appointment"); the safe answer is the default
+ 6. The safe answer ─► nothing is saved; the form keeps what was typed ─► STOP
+ 7. The manager checks everything again inside one locked transaction and saves
+ 8. A rule broken in the meantime, or a database problem ─► warning or error;
+    nothing is saved; the form keeps what was typed; no success message
+ 9. Only now: one short success message ("Client added successfully."); the
+    status bar names the record
+10. The table is reloaded
+```
+
+Questions are kept for what is permanent, financial, a status change, a change to a saved
+record, or throws typing away: a payment, a notarial entry, Save Changes, Confirm /
+Complete / Cancel / Reschedule, Activate / Deactivate, discarding unsaved changes and
+Exit. No question is asked for an ordinary addition, searching, filtering, choosing a
+record or moving between pages.
+
 ## 1.3 Booking an Appointment
 
 ```text
@@ -133,36 +162,39 @@ Every button follows the same path. The window never touches the database direct
    ▼
  ◇ A required field blank? ◇── Yes ─► warning naming the field; the cursor goes there ─► STOP
    ▼ No
- ◇ Conflict of interest? ◇── Yes ─► Warning listing each match:
-   │ No                              the adverse party has the name of a client, or
-   │                                 this client was an adverse party before
-   │                                 ◇ Book anyway? ◇── No ─► STOP (nothing saved)
-   │                                        │ Yes
-   │                                        ▼
-   │                              conflict check = "Acknowledged"
-   ▼ conflict check = "Clear"               │
-   ◄────────────────────────────────────────┘
+ Check without saving (appointment_manager.check_booking): real date, not in the
+ past, valid time, client exists, service active; end time = start time + service
+ duration
    ▼
- Validate: real date, not in the past, valid time, client exists, service active
-   ▼
- End time = start time + service duration
-   ▼
- ◇ Starts before 08:00 or ends after 17:00? ◇── Yes ─► refused ─► STOP
+ ◇ Starts before 08:00 or ends after 17:00? ◇── Yes ─► refused ─► STOP (nothing asked)
    │ No
    ▼
  ◇ Overlaps a Pending or Confirmed appointment? ◇── Yes ─► "Time slot already taken" ─► STOP
    │ No   (back-to-back is allowed; cancelled and completed slots are free)
    ▼
+ ◇ Conflict of interest? ◇── Yes ─► ONE warning question listing each match (the
+   │ No                              adverse party has the name of a client, or this
+   │                                 client was an adverse party before):
+   │                                 [Book Anyway] / [Go Back]
+   │                                    Go Back ─► STOP (nothing saved)
+   │                                    Book Anyway ─► conflict check = "Acknowledged"
+   ▼ conflict check = "Clear"                               │
+   │ (no question: an ordinary booking is saved at once)    │
+   ◄────────────────────────────────────────────────────────┘
+   ▼
+ Everything is checked again inside the locked transaction
+   ▼
  Create reference APT-YYYYMMDD-NNNN (booking date, numbered from 0001 each day)
    ▼
- Save with status "Pending"; the service's fee and duration are copied in
+ Save with status "Pending"; the service's fee and duration are copied in, and
+ created_at = the moment it was booked (kept apart from the appointment's own date)
    ▼
- Show "Appointment booked" with the reference, client, service, legal matter,
- date, time, fee and status; the new appointment is selected in the table ─► END
+ Show "Appointment booked successfully." (the status bar gives the reference); the
+ form is cleared for the next booking and nothing is selected in the table ─► END
 ```
 
 The manager checks for conflicts again when saving, so a conflict that appears between
-the warning and the save is still refused.
+the question and the save is still refused.
 
 ## 1.4 Recording a Legal Fee Payment
 
@@ -179,22 +211,28 @@ the warning and the save is still refused.
  automatically when the payment is saved".
    ▼
  ◇ Amount or method blank?                ◇── Yes ─► warning naming the field ─► STOP
+ Check without saving (transaction_manager.check_payment):
  ◇ Amount a valid peso amount above zero? ◇── No  ─► warning ─► STOP
-   ▼ Yes
- Confirm: amount, method, the OR number this payment will get (assigned
-          automatically), balance before the payment,
+ ◇ Appointment cancelled?                 ◇── Yes ─► warning ─► STOP
+ ◇ Amount more than the balance?          ◇── Yes ─► warning ─► STOP
+   ▼ (nothing has been asked yet)
+ Confirm: the appointment's reference, the amount, the OR number this payment
+          will get (assigned automatically) and
           "A saved payment cannot be edited or deleted."           ◄──────────┐
    ▼ Yes                                         (No ─► nothing saved ─► STOP)│
- ◇ Appointment cancelled?                 ◇── Yes ─► warning ─► STOP          │
- ◇ Amount more than the balance?          ◇── Yes ─► warning ─► STOP          │
+ Every rule is checked again in the locked transaction                         │
    ▼                                                                          │
  In the same locked transaction: work out the next OR number (OR-0001, …)     │
  ◇ Same number as the one just confirmed? ◇── No ─► nothing saved; ask again  │
    ▼ Yes                                     with the new number and balance ─┘
- Save the payment with that number, dated now
+ Save the payment with that number; payment_date = the computer's local date
+ and time at that moment (YYYY-MM-DD HH:MM:SS)
    ▼
- Recalculate total paid, balance and payment status; show "Payment recorded"
- with the OR number actually saved, the amount, method and new balance
+ Recalculate total paid, balance and payment status; show "Payment recorded
+ successfully." The status bar gives the OR number actually saved and the amount;
+ the Payment History lists the payment with its date and time and OR number, and
+ the Payment Summary shows the new balance. The payment form is cleared; the new
+ payment is listed, not selected
    ▼
  END
 ```
@@ -204,27 +242,40 @@ the warning and the save is still refused.
 ```text
  START
    ▼
- Enter Book No. and Series ─► [Next Doc. No.] suggests the next number (nothing saved)
+ The first detail typed or chosen in an empty form (or Next Doc. No.) starts the
+ entry: Entry date (YYYY-MM-DD) and Time (24-hour HH:MM) are taken ONCE from this
+ computer's clock. They cannot be typed and do not change while the form is filled in
    ▼
- Enter Page No., Doc. No., date, time, notarial act, document title, principals'
- names and addresses, identity (personally known and/or evidence of identity),
- witnesses, fee basis (Regular or Retainer), notarial fee, place, linked appointment
- (optional), remarks
+ Enter Book No. (a Roman numeral in capitals: I, II, III …) and Series
+ ─► [Next Doc. No.] suggests the next number (nothing saved); while that suggestion
+    is not changed by hand it follows any change of Book No. or Series
    ▼
+ Enter Page No., Doc. No., notarial act (Acknowledgment or Jurat), document title,
+ principals' names and addresses, identity (personally known and/or evidence of
+ identity), witnesses, fee basis (Regular or Retainer), notarial fee, place, linked
+ appointment (optional), remarks
+   ▼
+ ◇ Book No. typed but not a valid Roman numeral in capitals? ◇── Yes ─► warning ─► STOP
  ◇ A required field blank? ◇── Yes ─► warning naming the field ─► STOP (nothing asked)
    ▼ No
- Confirm: "Notarial register entries are permanent. Once saved, they cannot be
-          edited or deleted. Do you want to continue?"
-   ▼ Yes
+ Check without saving (notarial_register_manager.check_entry):
  ◇ Doc. No. already used in this Book and Series?   ◇── Yes ─► warning ─► STOP
  ◇ Date in the future, or outside the Series year?  ◇── Yes ─► warning ─► STOP
  ◇ Not personally known and no evidence of identity? ◇── Yes ─► warning ─► STOP
- ◇ Act is "Other" and no remarks?                    ◇── Yes ─► warning ─► STOP
+ ◇ Act not Acknowledgment or Jurat?                 ◇── Yes ─► warning ─► STOP
  ◇ Linked appointment missing or cancelled?         ◇── Yes ─► warning ─► STOP
-   ▼ all No
- Save the entry (permanent: the database refuses any change or deletion)
+   ▼ all No (nothing has been asked yet)
+ Confirm: the entry's citation (Doc. No., Page No., Book No., Series) and its
+          entry date and time, then "Notarial register entries are permanent.
+          Once saved, they cannot be edited or deleted."
+          [Save Permanent Entry] / [Go Back]
+   ▼ Save Permanent Entry
+ Everything is checked again; save the entry with the date and time exactly as
+ captured (permanent: the database refuses any change or deletion)
    ▼
- Form cleared for the next entry; Book No. and Series are kept
+ "Notarial register entry saved successfully."; the form is cleared for the next
+ entry (Book No. and Series are kept); the next entry captures its own date and
+ time; nothing is selected in the table
    ▼
  END
 ```
@@ -232,14 +283,30 @@ the warning and the save is still refused.
 ## 1.6 Managing Clients and Legal Services
 
 ```text
- New record:  fill the form ─► [Add] ─► saved ─► the saved record stays open for editing
- Edit record: click its row ─► form shows it ─► [Save Changes] ─► saved
+ New mode:  fill the form ─► [Add Client / Add Service] ─► checked ─► saved at once,
+            no question (created_at = now) ─► "Client added successfully." / "Legal
+            service added successfully." ─► the form is cleared and stays in New
+            mode; nothing is selected. A refused detail: a warning, nothing saved,
+            the form keeps what was typed
+ Edit mode: ONE click on a row ─► the form shows it ("Edit Client" / "Edit Legal
+            Service", with "Added on") ─► change something ─► [Save Changes]
+            ─► checked ─► "Save Changes": "Are you sure you want to save the
+            changes?" (nothing else: no name, changed fields or details)
+            [Save Changes] / [Keep Editing] ─► saved ─► "Client updated
+            successfully." / "Legal service updated successfully."; the record
+            stays selected and open. Nothing changed ─► "No changes to save" (no
+            question). created_at never changes.
                                 │
                                 └─ while editing: Add is greyed out (the open record
-                                   cannot be added twice); [Cancel Edit] empties the
-                                   form and discards unsaved changes
- Legal service only: [Deactivate] hides it from booking; [Activate] offers it again.
- Clients and services are never deleted.
+                                   cannot be added twice); [Cancel Edit] goes back to
+                                   New mode
+ Unsaved changes: Clear, Cancel Edit, clicking another record and Exit ask first,
+ "Discard unsaved changes?" [Discard Changes] / [Keep Editing], but only when
+ something was changed. Keep Editing leaves the form (and the selected row) as it was.
+ Moving to another page or tab asks nothing: every form keeps what was typed.
+ Legal service only: [Deactivate] (asks; warning) hides it from booking; [Activate]
+ (asks) offers it again. A change that does not apply (already active) is refused
+ before asking. Clients and services are never deleted.
 ```
 
 ## 1.7 Status Lifecycles
@@ -259,9 +326,23 @@ the warning and the save is still refused.
   cannot be cancelled.
 ```
 
-After **Confirm**, the program offers to record a payment. Choosing Yes opens Transaction
-Management with that appointment already chosen; nothing is paid until the lawyer saves
-a payment there. If the fee is already fully paid, no payment is offered.
+Every change asks first, after the change has been checked, in a short question that
+names only the appointment's reference: **Confirm** ([Confirm Appointment] / [Go Back];
+"Confirming does not record a payment"), **Complete** ([Mark as Completed] / [Go Back]),
+**Cancel** (a warning; [Cancel Appointment], shown in red, / [Keep Appointment]; the slot
+is freed and the record is kept as Cancelled), and **Reschedule** (the old and new times,
+"From …" and "To …"; [Reschedule] / [Go Back]). A change
+that is not allowed, for example on a Completed or Cancelled appointment or cancelling a
+paid one, is refused before any question. Success ("Appointment confirmed successfully.",
+"… completed / cancelled / rescheduled successfully.") is shown only after the database has
+changed.
+
+After **Confirm**, if a balance is left, the success and the offer to pay are one
+question: "Appointment confirmed successfully. Do you want to record a payment now?"
+([Record Payment] / [Not Now]).
+Choosing Record Payment opens Transaction Management with that appointment already
+chosen; nothing is paid until the lawyer saves a payment there. If the fee is already
+fully paid, no payment is offered.
 
 **Payment status** (calculated automatically, never typed or stored):
 
@@ -370,25 +451,27 @@ can be retired separately.
 │ price_centavos│       │ service_id FK         │        │ receipt_number   │
 │ duration_min │        │ date, start, end      │        │   (unique)       │
 │ status       │        │ fee_centavos,         │        │ payment_method   │
-└──────────────┘        │ duration_min (copies) │        │ payment_date     │
-                        │ status                │        │ notes            │
-┌──────────────┐        │ legal_matter          │        └──────────────────┘
-│   clients    │1      *│ adverse_party         │1      *┌──────────────────┐
-│──────────────│────────│ conflict_check        │────────│ notarial_register│
-│ client_id PK │        └──────────────────────┘ (optional)──────────────────│
-│ name         │                                          │ entry_id PK      │
-│ client_type  │        ┌──────────────────────┐          │ book/page/doc no.│
-│ contact      │        │ accounts (not used)  │          │ series_year      │
+│ created_at   │        │ duration_min (copies) │        │ payment_date     │
+└──────────────┘        │ status                │        │ notes            │
+                        │ legal_matter          │        └──────────────────┘
+┌──────────────┐        │ adverse_party         │1      *┌──────────────────┐
+│   clients    │1      *│ conflict_check        │────────│ notarial_register│
+│──────────────│────────│ created_at            │(optional)────────────────│
+│ client_id PK │        └──────────────────────┘          │ entry_id PK      │
+│ name         │                                          │ book/page/doc no.│
+│ client_type  │        ┌──────────────────────┐          │ series_year      │
+│ contact      │        │ accounts (not used)  │          │ entry_date, time │
 │ email        │        │──────────────────────│          │ act, title       │
 │ address      │        │ account_id PK        │          │ principals       │
-└──────────────┘        │ username, hash, salt │          │ identity, fee    │
-                        └──────────────────────┘          │ fee_basis        │
+│ created_at   │        │ username, hash, salt │          │ identity, fee    │
+└──────────────┘        └──────────────────────┘          │ fee_basis        │
                                                           │ appointment_id FK│
                                                           └──────────────────┘
 ```
 
-The schema version is 2 (`PRAGMA user_version`). The `accounts` table is part of the
-schema but no screen uses it; the program has no login.
+The schema version is 3 (`PRAGMA user_version`). The `accounts` table is part of the
+schema but no screen uses it; the program has no login, so no account or password times
+are recorded.
 
 **Schema versions and upgrades.** Version 1 was the first released schema. Version 2 adds
 one column, `notarial_register.fee_basis` (`Regular` or `Retainer`). When the program
@@ -397,6 +480,31 @@ COLUMN` and sets the version to 2, all in one transaction: every existing record
 and if the upgrade fails nothing is changed. Entries saved before the upgrade keep an
 empty fee basis (`NULL`) and show "Not recorded"; every new entry must have one. The
 permanent-entry triggers are not affected (they stop row changes, not new columns).
+
+Version 3 adds one column, `created_at`, to `clients`, `services` and `appointments`, in
+the same way: one `ALTER TABLE … ADD COLUMN` per table and the new version number, all in
+one transaction, run once. Every existing record is kept unchanged; its `created_at` is
+empty (`NULL`) because the time it was added was never recorded, and the screens show
+"Not recorded (saved before Schedryn kept this)". Nothing is made up and no record is
+rewritten. A database at version 1 receives both upgrades in turn.
+
+**Times recorded automatically** (never typed; the computer's local date and time):
+
+| Record | Column | Format | When it is taken | Changed later? |
+|---|---|---|---|---|
+| Client | `created_at` | `YYYY-MM-DD HH:MM:SS` | when the client is saved | Never (editing keeps it) |
+| Legal service | `created_at` | `YYYY-MM-DD HH:MM:SS` | when the service is saved (the starting services: when they are first added) | Never (editing, activating and deactivating keep it) |
+| Appointment | `created_at` | `YYYY-MM-DD HH:MM:SS` | when the appointment is booked | Never (rescheduling and status changes keep it); it is separate from `appointment_date` |
+| Payment | `payment_date` | `YYYY-MM-DD HH:MM:SS` | when the payment is saved | Never (payments cannot be changed) |
+| Notarial entry | `entry_date`, `entry_time` | `YYYY-MM-DD`, `HH:MM` | once, when a new entry is started on screen; saved exactly as captured | Never (entries are permanent) |
+
+The format is `database.TIMESTAMP_FORMAT`, the one payments already used, and
+`database.timestamp()` makes it. A `CHECK` rule accepts only that format (or `NULL` for
+older records). The time is taken only when the save happens: a refused or declined
+action records nothing. No separate "status changed at" time is kept: the status itself
+is stored, and nothing in the program reads such a time. The Dashboard and the search
+filters use the stored dates (an appointment's own date, a payment's `payment_date`),
+never the time a record was added.
 
 **OR numbers.** `receipt_number` is filled by `transaction_manager.next_or_number()` inside
 the same `BEGIN IMMEDIATE` transaction that saves the payment: `OR-` followed by the next
@@ -421,9 +529,17 @@ drop-down lists):
 | Client types | Individual · Business / Organization |
 | Service categories | Consultation · Notarial Service · Document Preparation · Document Review · Legal Representation |
 | Payment methods | Cash · Check · Bank Transfer · E-Wallet |
-| Notarial acts | Acknowledgment · Jurat · Oath / Affirmation · Signature Witnessing · Copy Certification · Other |
+| Notarial acts (new entries) | Acknowledgment · Jurat |
+| Notarial acts the register table accepts | Acknowledgment · Jurat · Oath / Affirmation · Signature Witnessing · Copy Certification · Other |
 | Notarial fee bases | Regular · Retainer |
 | Appointment statuses | Pending · Confirmed · Completed · Cancelled |
+
+The Notarial act list offers only **Acknowledgment** and **Jurat**
+(`database.NOTARIAL_ACT_CHOICES`), and `notarial_register_manager` refuses any other act
+for a new entry. The register table's own rule still accepts all six acts
+(`database.NOTARIAL_ACTS`), unchanged, because entries are permanent: an entry saved by an
+earlier version with Oath / Affirmation, Signature Witnessing, Copy Certification or Other
+is kept and shown exactly as saved. No schema change was made and no record was rewritten.
 
 **Starting legal services** (added only when the services table is empty): Legal
 Consultation (₱1,500, 60 min), Notarization of a Document (₱300, 15 min), Affidavit
@@ -437,7 +553,7 @@ later start.
 | Safeguard | Purpose |
 |---|---|
 | Foreign keys (switched on for every connection) with `ON DELETE RESTRICT` | A client, service or appointment in use cannot be deleted |
-| `CHECK` rules | Fees, durations and amounts above zero; only the allowed statuses, categories, types, methods and acts |
+| `CHECK` rules | Fees, durations and amounts above zero; only the allowed statuses, categories, types, methods and acts; `created_at` in `YYYY-MM-DD HH:MM:SS` or empty |
 | `UNIQUE` | Service names (ignoring letter case), appointment references, OR numbers, Doc. No. per Book and Series |
 | Triggers `stop_notarial_update` / `stop_notarial_delete` | Notarial entries are permanent |
 | Copies of fee and duration in each appointment | Changing a service never changes past appointments |
@@ -628,7 +744,7 @@ yet. Add one with the form.").
 |---|---|---|
 | Primary | Blue fill, white bold text | Add Client, Add Service, Book Appointment, Confirm, Record Payment, Save Entry |
 | Secondary | White with grey border | Save Changes, Clear / Cancel Edit, Search, Show All, Complete, Reschedule, Next Doc. No., Activate, Deactivate |
-| Danger | White with red text and border | Cancel Appointment |
+| Danger | White with red text and border | Cancel Appointment (and, in questions, Discard Changes, Cancel Appointment and Discard Changes and Exit) |
 
 **Forms**
 - Label on the left, field on the right; required fields marked with `*`.
@@ -642,8 +758,16 @@ yet. Add one with the form.").
 - **Date fields** (booking date, reschedule date) show the date as `YYYY-MM-DD` with a
   calendar icon; clicking it opens a month calendar with a navy title bar. Days before
   today are greyed out and cannot be chosen.
-- Values the program fills in itself (the OR number) are shown as read-only text, not as a
-  text box.
+- **Duration** (legal services): a list of the usual durations (15, 30, 45, 60, 90 and
+  120 minutes) and **Custom**, which shows a whole-number minutes box (a `QSpinBox`)
+  under the list. Only whole numbers above zero are accepted. A service whose duration is
+  not on the list (for example 75 minutes) is shown under Custom with its own number, so
+  editing it never replaces the duration.
+- Values the program fills in itself are shown as read-only text, not as a text box: the
+  OR number, "Added on" / "Booked on", and the notarial **Entry date** and **Time**
+  (grey, and they cannot be typed in or selected).
+- **Edit mode** title ("Edit Client", "Edit Legal Service") and **New mode** title ("New
+  Client", "New Legal Service") show which mode the form is in.
 - "Find appointment" search boxes above the appointment lists narrow the list as you type
   ("1 of 4 appointments match") without choosing anything.
 - Hints in small grey text under fields that need a format.
@@ -656,11 +780,16 @@ Register. The open tab is white with navy text; the others are light grey with g
 
 | Situation | How it is shown |
 |---|---|
-| Invalid input or broken rule | Warning window titled "Please check your input" with a plain explanation |
+| Invalid input or broken rule | Warning window titled "Please check your input" with a plain explanation; shown before any question |
 | Database problem | Error window titled "Database error"; nothing is saved |
-| Permanent or important action (complete, cancel, payment, notarial entry, exit) | Yes/No confirmation; No is the default |
-| Possible conflict of interest | Warning listing each match; the lawyer chooses whether to continue |
-| Successful action | Message in the status bar, and an information window after booking, recording a payment, saving a notarial entry or confirming a fully paid appointment |
+| Adding a client or a legal service, booking an appointment (ordinary additions) | No question: saved as soon as every check passes |
+| Saving changes, rescheduling, any status change, activating or deactivating a service, a payment, a notarial entry, exit | One confirmation question; its buttons name the action ("Save Changes" / "Keep Editing", "Save Permanent Entry" / "Go Back", "Cancel Appointment" / "Keep Appointment"); the safe answer is the default. The payment question keeps its Yes/No buttons and shows the OR number |
+| Unsaved changes about to be lost (Clear, Cancel Edit, choosing another record, Exit) | Warning "Discard unsaved changes?" with [Discard Changes] (red) / [Keep Editing]; asked only when something was changed |
+| Saving an edited record (Clients, Legal Services) | Always the same question, titled "Save Changes": "Are you sure you want to save the changes?" [Save Changes] / [Keep Editing]. No names, changed fields or details |
+| Possible conflict of interest | One warning question listing each match (the reason is kept): [Book Anyway] / [Go Back] |
+| Successful action | One short sentence in a window titled "Success", only after the database has saved it, never repeating the record's details: "Client added successfully.", "Client updated successfully.", "Legal service added / updated / activated / deactivated successfully.", "Appointment booked / confirmed / completed / cancelled / rescheduled successfully.", "Payment recorded successfully.", "Notarial register entry saved successfully." The status bar names the record (and a payment's OR number and amount); the tables show the rest |
+| Saving with nothing changed | Information "No changes to save"; nothing is asked or saved |
+| Searching, filtering, choosing a record, moving between pages | No dialog |
 
 **Message style:** short, plain sentences that say what went wrong and how to fix it, for
 example *"Client is required. Please select a client before booking the appointment."* or
@@ -668,9 +797,16 @@ example *"Client is required. Please select a client before booking the appointm
 any question is asked, and the cursor is put in that field. A message window is never
 empty: if no detail is available it says so.
 
+**One place for every dialog.** `gui_qt.py` has the dialog functions every screen uses:
+`show_success()` (one short sentence after a save), `show_info()`, `show_warning()`, `show_error()`,
+`ask_yes_no()`, `confirm()` (a question before an action, with the action's own button
+words) and `ask_discard_changes()`. A destructive answer is marked
+(`destructive=True`) and drawn in red.
+
 **Message windows in Windows dark mode.** All information, warning, error and Yes/No
 windows are built by one function, `make_message_box()`, which gives them their own light
-style (white background, `TEXT_DARK` text, white buttons, the default button in `ACCENT`).
+style (white background with a gold line along the top, `TEXT_DARK` text, white buttons,
+the default button in `ACCENT`, a destructive button in red).
 At start-up `apply_light_theme()` also asks Qt for the light colour scheme and sets a
 light palette, so the text stays readable whether Windows is in light or dark mode.
 
@@ -705,16 +841,22 @@ light palette, so the text stays readable whether Windows is in light or dark mo
 - **Search** by part of the name; **Show All** lists everyone.
 - **Appointment History:** click a client to see their appointments (date, time, reference,
   status, service, legal matter).
-- Add, edit and Cancel Edit as in section 1.6. Clients are never deleted.
+- **Added on:** shown in Edit mode (the time the client was saved; "Not recorded" for
+  clients saved before version 3).
+- Add, edit, Cancel Edit and the unsaved-changes question as in section 1.6. After adding,
+  the form is cleared and the new client is not selected. Clients are never deleted.
 
 ## 4.3 Legal Services (Appointment Management tab)
 
 - **Form:** name\* (unique, letter case ignored), category\*, fee\* in pesos (e.g. `1500`
-  or `1,500.50`), duration\* in whole minutes.
+  or `1,500.50`), duration\* (15, 30, 45, 60, 90 or 120 minutes, or Custom with any whole
+  number of minutes; section 3.6). In Edit mode, **Added on** is shown.
 - **Table:** all services, active and inactive, with status, category, fee and duration.
-- **Activate / Deactivate** under the table; only active services can be booked.
+- **Activate / Deactivate** under the table (each asks first); only active services can
+  be booked.
 - Add Service is greyed out while a service is open for editing; **Save Changes** saves it
-  and **Cancel Edit** discards the changes.
+  (after asking) and **Cancel Edit** goes back to New mode (asking first if something was
+  changed).
 - Changing a fee or duration never changes appointments already booked. Services are never
   deleted, and the lawyer's changes are kept on every later start.
 
@@ -737,10 +879,15 @@ light palette, so the text stays readable whether Windows is in light or dark mo
 - **Table:** reference, status, date, time, client, service, legal matter, fee and payment
   status; **search** by client name or reference, **filter** by date.
 - **Details panel** for the selected appointment: client, service, date and time, legal
-  matter, adverse party, fee, total paid, balance, payment status and conflict check.
+  matter, adverse party, fee, total paid, balance, payment status, conflict check and
+  **Booked on** (when it was booked; "Not recorded" for appointments booked before
+  version 3).
 - **Actions:** Reschedule (new date from the calendar and time, same rules as booking), Confirm, Complete,
-  Cancel Appointment. Buttons that do not apply to the status are greyed out. When an
-  appointment cannot be cancelled, a note under the buttons says why.
+  Cancel Appointment. Each is checked, then asked (section 1.7), then saved. Buttons that
+  do not apply to the status are greyed out. When an appointment cannot be cancelled, a
+  note under the buttons says why.
+- After booking, the form is cleared and nothing is selected; **Clear** asks first only
+  if something was typed.
 
 ## 4.5 Transaction Management
 
@@ -752,30 +899,55 @@ light palette, so the text stays readable whether Windows is in light or dark mo
   program gives the next number (`OR-0001`, `OR-0002`, …) when the payment is saved. The
   confirmation question shows the number the payment will get, and the payment is saved
   only with that number; if another payment took it first, nothing is saved and the
-  question is asked again with the new number. The success message and the Payment
-  History show the same number. The method stays chosen for the next payment.
+  question is asked again with the new number. The status bar and the Payment History
+  show the same number (the success message is only "Payment recorded successfully.").
+  After a payment is saved, the whole payment form
+  (amount, method and notes) is cleared and the new payment is listed but not selected.
+  **Clear** asks first only if something was typed.
   Record Payment is greyed out once the appointment is fully paid ("Fully paid: there is
   no balance left to pay.").
-- Partial payments are allowed; a payment may not be more than the balance. Payments are
-  dated when they are saved and cannot be edited or deleted.
+- Partial payments are allowed; a payment may not be more than the balance (refused before
+  the question). Payments are dated with the computer's local date and time at the moment
+  they are saved (shown in the Payment History) and cannot be edited, reversed or
+  deleted.
 - **Payment History:** date and time, OR number, amount, appointment, client, method and
   notes. **Search** by OR number, client or reference; **filter** by payment date; tick
   "Only the chosen appointment" to see one appointment's payments.
 
 ## 4.6 Notarial Register (Appointment Management tab)
 
-- **Form:** Book No.\* (text, e.g. `12` or `XII`), Series\* (the year), Page No.\* and
-  Doc. No.\* (whole numbers above zero), entry date\* and time\*, notarial act\*, document
+- **Form:** Book No.\* (a text box; a Roman numeral in capital letters, e.g. `I`, `II`,
+  `XII`; hint "Use Roman numerals (e.g., I, II, III)."), Series\* (the year), Page No.\*
+  and Doc. No.\* (whole numbers above zero), **Entry date** (`YYYY-MM-DD`) and **Time**
+  (24-hour `HH:MM`), filled in automatically and read only, notarial act\*
+  (**Acknowledgment** or **Jurat**), document
   title\*, principal names\* and addresses\*, "Personally known to me", evidence of identity
   (required if not personally known), witnesses, fee basis\* (**Regular**: paid by the
   principal for this act; **Retainer**: charged to the client's retainer agreement),
   notarial fee\* (above zero for both), place\*, linked appointment (optional; cancelled
-  ones are not listed), remarks (required for "Other").
-- The confirmation and the success message show the fee with its basis, for example
+  ones are not listed), remarks (optional).
+- **Book No.** is checked as a whole Roman numeral (I to MMMCMXCIX): digits (`12`), small
+  letters (`xii`), blanks and invalid numerals (`IIII`, `IC`, `IL`, `VX`) are refused
+  with a message that says what to type. Books saved earlier in another form (for example
+  `12`) are still listed and shown exactly as saved.
+- **Entry date and Time** are taken from this computer's clock once, when a new entry is
+  started (the first detail typed or chosen in an empty form, or Next Doc. No.). They do
+  not change while the form is filled in, are shown in the confirmation, and are saved
+  exactly as captured. Clear (after asking, if something was typed) or a successful save
+  starts a new entry, which captures its own time; declining the question or a refused
+  save keeps the captured time.
+- Entries saved by an earlier version with Oath / Affirmation, Signature Witnessing, Copy
+  Certification or Other are still listed and shown in the details exactly as saved; only
+  new entries are limited to the two acts.
+- The confirmation shows only the entry's citation and its entry date and time with the
+  permanent-entry warning; the success message is only "Notarial register entry saved
+  successfully."; the details panel shows the fee with its basis, for example
   "₱300.00 (Retainer)". Entries saved before version 2 show the fee basis as "Not
   recorded".
-- **Next Doc. No.** suggests the next unused number for the Book and Series; any other
-  unused number may be typed instead.
+- **Next Doc. No.** suggests the next unused number for the Book and Series (numbered
+  separately for each Book No. and Series); any other unused number may be typed instead.
+  While the suggestion is not changed by hand, it is worked out again whenever Book No. or
+  Series changes; a number typed by hand is never replaced.
 - **Table:** date, time, Doc. No., Book No., Series, act, document title, principals, fee and
   linked appointment; **search** principal names or document title; **filter** by Book No.
   and Series.
@@ -864,7 +1036,7 @@ $env:PYTHONPATH = ".\Legal_Management_System\legal_management_system"
 - The dialog tests draw every kind of message window under a simulated Windows dark-mode
   palette and measure the text colour against the background. This is a simulation: a
   check on a real Windows computer switched to dark mode is the manual step in 5.4.
-- Expected result at this revision: `Ran 528 tests`, `OK` (no failures, errors or skips).
+- Expected result at this revision: `Ran 663 tests`, `OK` (no failures, errors or skips).
 
 ## 5.4 Manual Test Steps
 
@@ -882,9 +1054,12 @@ labels below are the ones on screen.
    Type a matter (or choose a listed one: the box disappears).
 6. Date: click the calendar icon and choose a day. Days before today are grey and cannot
    be chosen. Start time: type e.g. `09:30`.
-7. Press **Book Appointment**. Expected: "Appointment booked" listing the reference
-   (`APT-…`), client, service, legal matter, date, time, fee and status Pending; the new
-   row is selected in the table.
+7. Press **Book Appointment**. Expected: no question; "Appointment booked successfully.";
+   the status bar gives the reference (`APT-…`); the form is cleared and no row is
+   selected. Click the new row: its details show "Booked on" with the current date and
+   time.
+8. Book the same date and time again. Expected: "Time slot already taken …", no success
+   message, and the form keeps what you typed.
 
 **Record a payment**
 1. Sidebar → **Transaction Management** → choose the appointment.
@@ -893,15 +1068,50 @@ labels below are the ones on screen.
 3. Enter amount `0` and press **Record Payment**. Expected: "Payment amount must be
    greater than zero."
 4. Enter a valid amount, choose a method, press **Record Payment**. The question shows
-   "OR number: OR-0001 (assigned automatically)" for the first payment. Choose **Yes**.
-   Expected: "Payment recorded successfully for APT-…" with the same OR number, the
-   amount, method and new balance; the same OR number in **Payment History**.
+   the appointment's reference, the amount and "OR number: OR-0001 (assigned
+   automatically)" for the first payment (not the client, method or balance). Choose
+   **Yes**.
+   Expected: "Payment recorded successfully."; the status bar and **Payment History**
+   show the same OR number (with the date and time in the history); the summary shows the
+   new balance; the payment form is empty again.
+
+**Notarial entry date, time, Book No. and act**
+1. **Appointment Management** → **Notarial Register** tab. Expected: Entry date and Time
+   are empty, grey and cannot be typed in; the **Notarial act** list shows only
+   **Acknowledgment** and **Jurat**.
+2. Type `XII` in Book No. Expected: Entry date and Time now show this computer's date
+   (`YYYY-MM-DD`) and time (`HH:MM`). Wait a minute and fill other fields: they do not
+   change.
+3. Type the Series and press **Next Doc. No.**, then change Book No. to `XIII`. Expected:
+   the Doc. No. changes to the next number for Book XIII.
+4. Change Book No. to `12` and press **Save Entry**. Expected: "Book No. must be written
+   in Roman numerals, not digits …"; nothing is asked or saved. Put `XII` back.
+5. Fill the rest and press **Save Entry**. Expected: the question shows the entry date and
+   time captured in step 2, with **Save Permanent Entry** and **Go Back**. Save. Expected:
+   the table and details show exactly that date and time; the form is cleared (Book No.
+   and Series kept) and the next entry captures its own time.
 
 **Notarial entry with a retainer**
 1. **Appointment Management** → **Notarial Register** tab; fill the entry.
 2. Fee basis: choose **Retainer**; the hint reads "Charged to the client's retainer
-   agreement". Enter the notarial fee and press **Save Entry** → **Yes**. Expected: the
-   entry is saved and the message shows the fee with "(Retainer)".
+   agreement". Enter the notarial fee and press **Save Entry**; choose **Save Permanent
+   Entry**. Expected: "Notarial register entry saved successfully."; click the entry: its
+   details show the fee and Fee basis Retainer.
+
+**Unsaved changes**
+1. **Clients** tab: click a client once. Expected: the form shows it in Edit mode with
+   **Save Changes** and **Cancel Edit**.
+2. Change the address and click another client. Expected: "Discard unsaved changes?" with
+   **Discard Changes** (red) and **Keep Editing**. Keep Editing leaves your change and the
+   first client selected.
+3. Press **Save Changes**. Expected: "Save Changes" — "Are you sure you want to save the
+   changes?" with **Save Changes** and **Keep Editing** and nothing else. Keep Editing
+   saves nothing. Press it again and choose Save Changes; after saving, "Client updated successfully." and
+   the client stays selected.
+4. Press **Clear** on an empty form, then add a new client. Expected: no question;
+   "Client added successfully."; the form is empty again.
+5. Type in any form and press **Exit**. Expected: a question naming the form with
+   **Discard Changes and Exit** and **Keep Editing**.
 
 **Dark mode**
 1. Windows Settings → Personalization → Colors → **Choose your mode: Dark**.

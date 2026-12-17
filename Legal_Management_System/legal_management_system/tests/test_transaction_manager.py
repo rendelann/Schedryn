@@ -625,5 +625,44 @@ class DatabaseErrorTests(PaymentTestCase):
             self.pay()
 
 
+class CheckPaymentTests(PaymentTestCase):
+    """check_payment: the same checks as record_payment, without saving; the
+    payment time is the clock when it is saved."""
+
+    def test_returns_the_amount_and_balance(self):
+        self.pay("500")
+        checked = transaction_manager.check_payment(self.connection, self.appointment_id,
+                                                    "250.50", "E-Wallet", "second")
+        self.assertEqual((checked["amount_centavos"], checked["balance_centavos"]),
+                         (25050, 100000))
+        self.assertEqual(self.count(), 1)
+        self.assertFalse(self.connection.in_transaction)
+
+    def test_refuses_what_recording_refuses(self):
+        cancelled = self.book("13:00", client=self.ben)
+        appointment_manager.cancel_appointment(self.connection, cancelled)
+        cases = {"above the balance": (self.appointment_id, "1500.01", "Cash"),
+                 "zero": (self.appointment_id, "0", "Cash"),
+                 "unknown method": (self.appointment_id, "100", "Barter"),
+                 "cancelled appointment": (cancelled, "100", "Cash")}
+        for label, (appointment_id, amount, method) in cases.items():
+            with self.subTest(label):
+                with self.assertRaises(ValueError) as checked:
+                    transaction_manager.check_payment(self.connection, appointment_id,
+                                                      amount, method)
+                with self.assertRaises(ValueError) as recorded:
+                    self.pay(amount, method, appointment_id=appointment_id)
+                self.assertEqual(str(checked.exception), str(recorded.exception))
+        self.assertEqual(self.count(), 0)
+
+    def test_the_payment_time_is_the_moment_it_is_saved(self):
+        payment = self.pay(now=datetime(2026, 12, 2, 15, 42, 7))
+        self.assertEqual(payment["payment_date"], "2026-12-02 15:42:07")
+        before = datetime.now().replace(microsecond=0)
+        payment = transaction_manager.record_payment(self.connection, self.appointment_id,
+                                                     "100", "Cash")
+        recorded = datetime.strptime(payment["payment_date"], database.TIMESTAMP_FORMAT)
+        self.assertTrue(before <= recorded <= datetime.now())
+
 if __name__ == "__main__":
     unittest.main()

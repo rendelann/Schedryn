@@ -17,20 +17,35 @@ entry, or a missing or cancelled linked appointment raises ValueError with a
 message for the user. Other database problems (sqlite3.Error) are passed on.
 
 Rules (Schedryn.md section 1.5 plus the approved decisions):
-- Book No. is text ("12" or "XII"); Series is the year; Page No. and Doc. No.
-  are whole numbers above zero. A Doc. No. may be used once per Book and
-  Series (Book compared ignoring capitals). suggest_next_doc_no() only
-  suggests a number; any unused positive Doc. No. is accepted.
+- Book No. of a new entry is a valid Roman numeral in capital letters (I, II,
+  III, IV, ... up to MMMCMXCIX): digits ("1"), small letters ("iv") and
+  invalid combinations ("IIII", "IC", "IL", "VX") are refused. The column is
+  text, and entries saved earlier with another Book No. (for example "12")
+  are kept and listed exactly as saved. Series is the year; Page No. and
+  Doc. No. are whole numbers above zero. A Doc. No. may be used once per
+  Book and Series (Book compared ignoring capitals). suggest_next_doc_no()
+  only suggests a number; any unused positive Doc. No. is accepted.
+- Entry date and time: the screen fills them in automatically with the
+  computer's local date and time when a new entry is started (they cannot be
+  typed there) and passes them here; this module checks them like any date.
 - The entry date may not be in the future and must fall within the Series
   year; an entry dated today may not have a time later than now.
 - Identity: the principal is personally known, or competent evidence of
   identity is given (it may also be given when personally known).
-- For the act 'Other', the specific act must be written in remarks.
+- Notarial act: a new entry records one of database.NOTARIAL_ACT_CHOICES
+  (Acknowledgment or Jurat). Entries saved by earlier versions with another
+  act (Oath / Affirmation, Signature Witnessing, Copy Certification, Other)
+  are kept and read back exactly as saved; the database still accepts those
+  acts, so their records stay valid.
 - Fee basis: Regular (paid for this act) or Retainer (charged to the client's
   retainer agreement), from database.NOTARIAL_FEE_BASES. The fee amount is
   required and above zero either way. Entries saved before the basis was
   recorded (schema 1) have fee_basis None.
 - A linked appointment must exist and must not be Cancelled.
+
+check_entry() makes every check of create_entry() without saving, so the
+screen can name a problem before asking the lawyer to make the entry
+permanent; create_entry() checks everything again inside its locked write.
 """
 
 from __future__ import annotations
@@ -60,6 +75,11 @@ SERIES_LAST_YEAR = 9999
 _DATE_PATTERN = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _TIME_PATTERN = re.compile(r"([01]?[0-9]|2[0-3]):([0-5][0-9])")
 _WHOLE_NUMBER_PATTERN = re.compile(r"[0-9]+")
+# A Roman numeral from 1 to 3999 in standard form (thousands, hundreds, tens,
+# units), in capital letters. It also matches "", which is refused separately.
+_ROMAN_NUMERAL_PATTERN = re.compile(
+    r"M{0,3}(CM|CD|D?C{0,3})(XC|XL|L?X{0,3})(IX|IV|V?I{0,3})")
+BOOK_NO_HINT = "Use Roman numerals (e.g., I, II, III)."
 
 _SELECT_ENTRIES = (
     "SELECT n.entry_id, n.book_no, n.page_no, n.doc_no, n.series_year, "
@@ -125,7 +145,7 @@ def suggest_next_doc_no(connection: sqlite3.Connection, book_no: str,
     far plus one, or 1 for a new Book or Series. Only a suggestion; the save
     itself checks that the number is unused.
     """
-    book_no = _check_text(book_no, "Book No.", BOOK_NO_MAX_LENGTH, required=True)
+    book_no = check_book_no(book_no)
     series_year = _check_series_year(series_year_text)
     highest = connection.execute(
         "SELECT max(doc_no) FROM notarial_register WHERE book_no = ? AND series_year = ?",
@@ -150,27 +170,117 @@ def create_entry(connection: sqlite3.Connection, *, book_no: str, series_year_te
     All arguments after the connection must be given by name.
     fee_basis is one of database.NOTARIAL_FEE_BASES (the screen always passes
     the lawyer's choice; "Regular" is only the default for other callers).
-    'now' is the current date and time (for tests).
+    'now' is the current date and time (for tests); the entry date and time
+    may not be later than it.
     """
+    entry = _clean_entry(
+        book_no=book_no, series_year_text=series_year_text, page_no_text=page_no_text,
+        doc_no_text=doc_no_text, entry_date_text=entry_date_text,
+        entry_time_text=entry_time_text, notarial_act=notarial_act,
+        document_title=document_title, principal_names=principal_names,
+        principal_addresses=principal_addresses, personally_known=personally_known,
+        competent_evidence=competent_evidence, witnesses=witnesses, fee_text=fee_text,
+        fee_basis=fee_basis, place=place, appointment_id=appointment_id,
+        remarks=remarks, now=now)
+
+    # --- recheck and save inside one locked write ---------------------------
+    with database.write_transaction(connection):
+        entry = _check_entry_in_database(connection, entry)
+        cursor = _insert(connection, tuple(entry[key] for key in _INSERT_COLUMNS))
+    return get_entry(connection, cursor.lastrowid)
+
+
+def check_entry(connection: sqlite3.Connection, *, book_no: str, series_year_text: str,
+                page_no_text: str, doc_no_text: str, entry_date_text: str,
+                entry_time_text: str, notarial_act: str, document_title: str,
+                principal_names: str, principal_addresses: str,
+                personally_known: bool, competent_evidence: str = "",
+                witnesses: str = "", fee_text: str, fee_basis: str = "Regular",
+                place: str, appointment_id: int | None = None, remarks: str = "",
+                now: datetime | None = None) -> dict:
+    """
+    Check an entry exactly as create_entry() would, without saving it.
+    Returns the cleaned values (the table's column names, personally_known as
+    True/False, plus appointment_reference); raises ValueError otherwise.
+    """
+    entry = _clean_entry(
+        book_no=book_no, series_year_text=series_year_text, page_no_text=page_no_text,
+        doc_no_text=doc_no_text, entry_date_text=entry_date_text,
+        entry_time_text=entry_time_text, notarial_act=notarial_act,
+        document_title=document_title, principal_names=principal_names,
+        principal_addresses=principal_addresses, personally_known=personally_known,
+        competent_evidence=competent_evidence, witnesses=witnesses, fee_text=fee_text,
+        fee_basis=fee_basis, place=place, appointment_id=appointment_id,
+        remarks=remarks, now=now)
+    entry = _check_entry_in_database(connection, entry)
+    entry["personally_known"] = bool(entry["personally_known"])
+    return entry
+
+
+def check_book_no(book_no: str) -> str:
+    """
+    The Book No. of a new entry: a valid Roman numeral in capital letters
+    (I, II, III, IV, ...), returned without surrounding spaces. Raises
+    ValueError for a blank value, digits, small letters or an invalid
+    numeral such as IIII, IC, IL or VX.
+    """
+    text = book_no.strip()
+    if text == "":
+        raise ValueError("Book No. is required. " + BOOK_NO_HINT)
+    if any(character.isdigit() for character in text):
+        raise ValueError("Book No. must be written in Roman numerals, not digits "
+                         "(for example I, II, III instead of 1, 2, 3).")
+    if len(text) > BOOK_NO_MAX_LENGTH or _ROMAN_NUMERAL_PATTERN.fullmatch(text) is None:
+        if _ROMAN_NUMERAL_PATTERN.fullmatch(text.upper()) is not None:
+            raise ValueError("Book No. must be written in capital letters (for example "
+                             + text.upper() + ", not " + text + ").")
+        raise ValueError("Book No. \"" + text + "\" is not a valid Roman numeral. "
+                         "Please use a Roman numeral in capital letters, for example "
+                         "I, II, III, IV or IX.")
+    return text
+
+
+# ---------------------------------------------------------------------------
+# Private helpers
+# ---------------------------------------------------------------------------
+
+# The columns create_entry() fills, in the order _insert() expects them.
+_INSERT_COLUMNS = (
+    "book_no", "page_no", "doc_no", "series_year", "entry_date", "entry_time",
+    "notarial_act", "document_title", "principal_names", "principal_addresses",
+    "personally_known", "competent_evidence", "witnesses", "fee_centavos",
+    "fee_basis", "place", "appointment_id", "remarks")
+
+
+def _clean_entry(*, book_no: str, series_year_text: str, page_no_text: str,
+                 doc_no_text: str, entry_date_text: str, entry_time_text: str,
+                 notarial_act: str, document_title: str, principal_names: str,
+                 principal_addresses: str, personally_known: bool,
+                 competent_evidence: str, witnesses: str, fee_text: str,
+                 fee_basis: str, place: str, appointment_id: int | None,
+                 remarks: str, now: datetime | None) -> dict:
+    """Check everything that does not need the database; return the values
+    to save by column name (personally_known as 1 or 0)."""
     if now is None:
         now = datetime.now()
 
-    # --- check everything that does not need the database -------------------
-    book_no = _check_text(book_no, "Book No.", BOOK_NO_MAX_LENGTH, required=True)
+    book_no = check_book_no(book_no)
     series_year = _check_series_year(series_year_text)
     page_no = _check_whole_number(page_no_text, "Page No.")
     doc_no = _check_whole_number(doc_no_text, "Doc. No.")
     entry_date = _check_entry_date(entry_date_text, series_year, now)
     entry_time = _check_entry_time(entry_time_text, entry_date, now)
 
-    # The approved acts are enforced by the database itself (see database.py);
-    # _insert turns a refusal into a ValueError.
+    # Only the acts on the drop-down list may be recorded now. The database
+    # accepts every act on database.NOTARIAL_ACTS (older entries may hold one
+    # of the others), so this check is what limits new entries.
     notarial_act = notarial_act.strip()
     if notarial_act == "":
         raise ValueError("Notarial act is required.")
+    if notarial_act not in database.NOTARIAL_ACT_CHOICES:
+        raise ValueError("Please choose a notarial act from the approved list ("
+                         + " or ".join(database.NOTARIAL_ACT_CHOICES) + ").")
     remarks = _check_text(remarks, "Remarks", REMARKS_MAX_LENGTH)
-    if notarial_act == "Other" and remarks is None:
-        raise ValueError("For the act 'Other', describe the specific act in Remarks.")
 
     document_title = _check_text(document_title, "Document title",
                                  DOCUMENT_TITLE_MAX_LENGTH, required=True)
@@ -195,32 +305,36 @@ def create_entry(connection: sqlite3.Connection, *, book_no: str, series_year_te
         raise ValueError("Fee basis is required. Please choose "
                          + " or ".join(database.NOTARIAL_FEE_BASES) + ".")
     place = _check_text(place, "Place", PLACE_MAX_LENGTH, required=True)
-
-    # --- recheck and save inside one locked write ---------------------------
-    with database.write_transaction(connection):
-        if appointment_id is not None:
-            appointment = appointment_manager.get_appointment(connection, appointment_id)
-            if appointment["status"] == "Cancelled":
-                raise ValueError("Appointment " + appointment["appointment_reference"]
-                                 + " is cancelled and cannot be linked to a notarial entry.")
-        used = connection.execute(
-            "SELECT book_no FROM notarial_register "
-            "WHERE book_no = ? AND series_year = ? AND doc_no = ?",
-            (book_no, series_year, doc_no)).fetchone()
-        if used is not None:
-            raise ValueError("Doc. No. " + str(doc_no) + " is already used in Book "
-                             + used["book_no"] + ", Series " + str(series_year) + ".")
-        cursor = _insert(connection, (
-            book_no, page_no, doc_no, series_year, entry_date, entry_time,
-            notarial_act, document_title, principal_names, principal_addresses,
-            1 if personally_known else 0, competent_evidence, witnesses,
-            fee_centavos, fee_basis, place, appointment_id, remarks))
-    return get_entry(connection, cursor.lastrowid)
+    return {"book_no": book_no, "page_no": page_no, "doc_no": doc_no,
+            "series_year": series_year, "entry_date": entry_date, "entry_time": entry_time,
+            "notarial_act": notarial_act, "document_title": document_title,
+            "principal_names": principal_names, "principal_addresses": principal_addresses,
+            "personally_known": 1 if personally_known else 0,
+            "competent_evidence": competent_evidence, "witnesses": witnesses,
+            "fee_centavos": fee_centavos, "fee_basis": fee_basis, "place": place,
+            "appointment_id": appointment_id, "remarks": remarks}
 
 
-# ---------------------------------------------------------------------------
-# Private helpers
-# ---------------------------------------------------------------------------
+def _check_entry_in_database(connection: sqlite3.Connection, entry: dict) -> dict:
+    """The checks that need the database: the linked appointment can be
+    linked, and the Doc. No. is unused in its Book and Series. Returns the
+    entry with appointment_reference added."""
+    reference = None
+    if entry["appointment_id"] is not None:
+        appointment = appointment_manager.get_appointment(connection,
+                                                          entry["appointment_id"])
+        reference = appointment["appointment_reference"]
+        if appointment["status"] == "Cancelled":
+            raise ValueError("Appointment " + reference
+                             + " is cancelled and cannot be linked to a notarial entry.")
+    used = connection.execute(
+        "SELECT book_no FROM notarial_register "
+        "WHERE book_no = ? AND series_year = ? AND doc_no = ?",
+        (entry["book_no"], entry["series_year"], entry["doc_no"])).fetchone()
+    if used is not None:
+        raise ValueError("Doc. No. " + str(entry["doc_no"]) + " is already used in Book "
+                         + used["book_no"] + ", Series " + str(entry["series_year"]) + ".")
+    return dict(entry, appointment_reference=reference)
 
 def _entry_from_row(row: sqlite3.Row) -> dict:
     entry = dict(row)

@@ -8,6 +8,7 @@ import appointment_manager
 import client_manager
 import database
 import service_manager
+import transaction_manager
 
 NOW = datetime(2026, 12, 1, 7, 0)        # booking moment: Tuesday, before office hours
 DAY = "2026-12-02"                       # appointment date used by most tests
@@ -15,7 +16,7 @@ DAY = "2026-12-02"                       # appointment date used by most tests
 APPOINTMENT_KEYS = {
     "appointment_id", "appointment_reference", "client_id", "service_id",
     "appointment_date", "start_time", "end_time", "fee_centavos", "duration_min",
-    "status", "legal_matter", "adverse_party", "conflict_check",
+    "status", "legal_matter", "adverse_party", "conflict_check", "created_at",
     "client_name", "service_name",
 }
 
@@ -577,6 +578,118 @@ class DatabaseErrorTests(AppointmentTestCase):
         with self.assertRaises(sqlite3.Error):
             self.book()
 
+
+class CheckAndBookingTimeTests(AppointmentTestCase):
+    """check_booking, check_reschedule and check_status_change make the same
+    checks as saving, without saving; created_at is when it was booked."""
+
+    def test_the_booking_time_is_recorded_apart_from_the_appointment_date(self):
+        appointment = self.book(day="2026-12-04", start="10:00")
+        self.assertEqual(appointment["created_at"], "2026-12-01 07:00:00")
+        self.assertEqual(appointment["appointment_date"], "2026-12-04")
+
+    def test_the_booking_time_never_changes(self):
+        appointment_id = self.book()["appointment_id"]
+        appointment_manager.reschedule_appointment(self.connection, appointment_id,
+                                                   "2026-12-04", "13:00", NOW)
+        appointment_manager.confirm_appointment(self.connection, appointment_id)
+        appointment_manager.cancel_appointment(self.connection, appointment_id)
+        self.assertEqual(self.stored(appointment_id)["created_at"], "2026-12-01 07:00:00")
+
+    def test_check_booking_returns_what_would_be_booked(self):
+        booking = appointment_manager.check_booking(
+            self.connection, self.ana, self.services["Legal Consultation"],
+            "Land title concern", "", DAY, "10:00", NOW)
+        self.assertEqual(
+            {key: booking[key] for key in ("client_name", "service_name", "appointment_date",
+                                           "start_time", "end_time", "fee_centavos",
+                                           "duration_min", "adverse_party")},
+            {"client_name": "Ana Cruz", "service_name": "Legal Consultation",
+             "appointment_date": DAY, "start_time": "10:00", "end_time": "11:00",
+             "fee_centavos": 150000, "duration_min": 60, "adverse_party": None})
+        self.assertEqual(self.count(), 0)
+        self.assertFalse(self.connection.in_transaction)
+
+    def test_check_booking_refuses_what_booking_refuses(self):
+        self.book(start="10:00")
+        cases = {"taken slot": {"start": "10:30"},
+                 "after office hours": {"start": "16:30"},
+                 "in the past": {"day": "2026-11-30"},
+                 "blank matter": {"legal_matter": " "}}
+        for label, details in cases.items():
+            with self.subTest(label):
+                values = {"start": "10:00", "day": DAY,
+                          "legal_matter": "Land title concern", **details}
+                with self.assertRaises(ValueError) as checked:
+                    appointment_manager.check_booking(
+                        self.connection, self.ben, self.services["Legal Consultation"],
+                        values["legal_matter"], "", values["day"], values["start"], NOW)
+                with self.assertRaises(ValueError) as booked:
+                    self.book(client=self.ben, **details)
+                self.assertEqual(str(checked.exception), str(booked.exception))
+        self.assertEqual(self.count(), 1)
+
+    def test_check_reschedule_gives_the_new_times_without_saving(self):
+        appointment_id = self.book(start="10:00")["appointment_id"]
+        moved = appointment_manager.check_reschedule(self.connection, appointment_id,
+                                                     "2026-12-04", "13:15", NOW)
+        self.assertEqual((moved["appointment_date"], moved["start_time"]), (DAY, "10:00"))
+        self.assertEqual((moved["new_date"], moved["new_start_time"], moved["new_end_time"]),
+                         ("2026-12-04", "13:15", "14:15"))
+        self.assertEqual(self.stored(appointment_id)["start_time"], "10:00")
+
+    def test_check_reschedule_refuses_final_statuses_and_taken_slots(self):
+        taken = self.book(start="14:00", client=self.ben)["appointment_id"]
+        appointment_id = self.book(start="10:00")["appointment_id"]
+        with self.assertRaises(ValueError):
+            appointment_manager.check_reschedule(self.connection, appointment_id,
+                                                 DAY, "14:30", NOW)
+        appointment_manager.cancel_appointment(self.connection, taken)
+        appointment_manager.check_reschedule(self.connection, appointment_id,
+                                             DAY, "14:30", NOW)    # freed by cancelling
+        appointment_manager.cancel_appointment(self.connection, appointment_id)
+        with self.assertRaises(ValueError):
+            appointment_manager.check_reschedule(self.connection, appointment_id,
+                                                 DAY, "15:00", NOW)
+
+    def test_check_status_change_allows_only_the_existing_transitions(self):
+        appointment_id = self.book()["appointment_id"]
+        check = appointment_manager.check_status_change
+        allowed = {"Pending": {"Confirmed", "Cancelled"},
+                   "Confirmed": {"Completed", "Cancelled"},
+                   "Completed": set(), "Cancelled": set()}
+        steps = [("Pending", None),
+                 ("Confirmed", appointment_manager.confirm_appointment),
+                 ("Completed", appointment_manager.complete_appointment)]
+        for status, action in steps:
+            if action is not None:
+                action(self.connection, appointment_id)
+            for new_status in ("Confirmed", "Completed", "Cancelled"):
+                with self.subTest(status=status, new_status=new_status):
+                    if new_status in allowed[status]:
+                        self.assertEqual(check(self.connection, appointment_id,
+                                               new_status)["status"], status)
+                    else:
+                        with self.assertRaises(ValueError):
+                            check(self.connection, appointment_id, new_status)
+                    self.assertEqual(self.stored(appointment_id)["status"], status)
+        with self.assertRaises(ValueError):
+            check(self.connection, appointment_id, "Rescheduled")     # not a status action
+
+    def test_check_status_change_refuses_cancelling_a_paid_appointment(self):
+        appointment_id = self.book()["appointment_id"]
+        transaction_manager.record_payment(self.connection, appointment_id, "100", "Cash",
+                                           now=NOW)
+        with self.assertRaises(ValueError):
+            appointment_manager.check_status_change(self.connection, appointment_id,
+                                                    "Cancelled")
+        self.assertEqual(self.stored(appointment_id)["status"], "Pending")
+
+    def test_confirming_records_no_payment(self):
+        appointment_id = self.book()["appointment_id"]
+        appointment_manager.confirm_appointment(self.connection, appointment_id)
+        self.assertEqual(self.connection.execute(
+            "SELECT COUNT(*) FROM transactions").fetchone()[0], 0)
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,9 +2,11 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
+import client_manager
 import database
 import services
 
@@ -18,8 +20,12 @@ EXPECTED_TABLES = {
 SERVICE_CATEGORIES = ["Consultation", "Notarial Service", "Document Preparation",
                       "Document Review", "Legal Representation"]
 CLIENT_TYPES = ["Individual", "Business / Organization"]
+# Every act the register table accepts: entries saved by earlier versions may
+# hold any of them, so the table keeps accepting all six.
 NOTARIAL_ACTS = ["Acknowledgment", "Jurat", "Oath / Affirmation",
                  "Signature Witnessing", "Copy Certification", "Other"]
+# The acts a new entry may record (the drop-down list).
+NOTARIAL_ACT_CHOICES = ["Acknowledgment", "Jurat"]
 PAYMENT_METHODS = ["Cash", "Check", "Bank Transfer", "E-Wallet"]
 APPOINTMENT_STATUSES = ["Pending", "Confirmed", "Completed", "Cancelled"]
 NOTARIAL_FEE_BASES = ["Regular", "Retainer"]
@@ -161,7 +167,7 @@ class InitializationTests(DatabaseTestCase):
     def test_schema_version_is_set(self):
         self.assertEqual(database.get_schema_version(self.connection),
                          database.SCHEMA_VERSION)
-        self.assertEqual(database.SCHEMA_VERSION, 2)
+        self.assertEqual(database.SCHEMA_VERSION, 3)
 
     def test_init_twice_is_safe_and_keeps_data(self):
         self.add_client_and_service()
@@ -432,7 +438,7 @@ class BookNumberTests(DatabaseTestCase):
         self.assertEqual(columns["page_no"], "INTEGER")
         self.assertEqual(columns["doc_no"], "INTEGER")
         self.assertEqual(columns["fee_basis"], "TEXT")
-        self.assertEqual(database.SCHEMA_VERSION, 2)
+        self.assertEqual(database.SCHEMA_VERSION, 3)
 
 
 # ---------------------------------------------------------------------------
@@ -550,6 +556,7 @@ class SharedListTests(DatabaseTestCase):
             "SERVICE_CATEGORIES": SERVICE_CATEGORIES,
             "PAYMENT_METHODS": PAYMENT_METHODS,
             "NOTARIAL_ACTS": NOTARIAL_ACTS,
+            "NOTARIAL_ACT_CHOICES": NOTARIAL_ACT_CHOICES,
             "APPOINTMENT_STATUSES": APPOINTMENT_STATUSES,
             "NOTARIAL_FEE_BASES": NOTARIAL_FEE_BASES,
         }
@@ -558,6 +565,10 @@ class SharedListTests(DatabaseTestCase):
                 shared = getattr(database, name)
                 self.assertIs(type(shared), tuple)      # cannot be changed by accident
                 self.assertEqual(shared, tuple(values))  # same values, same order
+
+    def test_notarial_act_choices_are_accepted_by_the_table(self):
+        # Every act a new entry may record is one the table's rule accepts.
+        self.assertTrue(set(database.NOTARIAL_ACT_CHOICES) <= set(database.NOTARIAL_ACTS))
 
     def test_list_values_are_clean(self):
         for values, table, column, row in self.shared_lists():
@@ -777,12 +788,32 @@ class NotarialRegisterTests(DatabaseTestCase):
 # Upgrading a schema 1 database (made before the fee basis was recorded)
 # ---------------------------------------------------------------------------
 
+def schema_2_statements():
+    """The schema exactly as version 2 created it: the same statements
+    without the created_at columns (added by schema 3)."""
+    column = database._CREATED_AT_COLUMN
+    booked = ("        -- When the appointment was booked (not when it takes place).\n"
+              "        " + column + ",\n")
+    statements = []
+    for statement in database.SCHEMA_STATEMENTS:
+        for table in ("clients", "services"):
+            if "CREATE TABLE IF NOT EXISTS " + table + " (" in statement:
+                assert ",\n        " + column + "\n" in statement
+                statement = statement.replace(",\n        " + column + "\n", "\n")
+        if "CREATE TABLE IF NOT EXISTS appointments (" in statement:
+            assert booked in statement
+            statement = statement.replace(booked, "")
+        assert "created_at" not in statement
+        statements.append(statement)
+    return statements
+
+
 def schema_1_statements():
-    """The schema exactly as version 1 created it: the same statements
+    """The schema exactly as version 1 created it: the schema 2 statements
     without the fee_basis column (added by schema 2)."""
     column = "        " + database._FEE_BASIS_COLUMN + ",\n"
     statements = []
-    for statement in database.SCHEMA_STATEMENTS:
+    for statement in schema_2_statements():
         if "CREATE TABLE IF NOT EXISTS notarial_register" in statement:
             assert column in statement
             statement = statement.replace(column, "")
@@ -881,7 +912,7 @@ class UpgradeTests(unittest.TestCase):
                              {2: database._UPGRADES[2] + ("THIS IS NOT SQL",)}):
             database.init_db(self.db_path)
         connection = self.open()
-        self.assertEqual(database.get_schema_version(connection), 2)
+        self.assertEqual(database.get_schema_version(connection), database.SCHEMA_VERSION)
 
     def test_a_failed_upgrade_keeps_every_record_and_can_be_retried(self):
         with mock.patch.dict(database._UPGRADES,
@@ -897,7 +928,7 @@ class UpgradeTests(unittest.TestCase):
                 "SELECT COUNT(*) FROM transactions").fetchone()[0], 1)
         database.init_db(self.db_path)                      # the next start upgrades it
         connection = self.open()
-        self.assertEqual(database.get_schema_version(connection), 2)
+        self.assertEqual(database.get_schema_version(connection), database.SCHEMA_VERSION)
         self.assertIn("fee_basis", self.columns(connection))
 
     def test_a_failed_upgrade_leaves_the_database_as_it_was(self):
@@ -908,6 +939,116 @@ class UpgradeTests(unittest.TestCase):
         with database.open_connection(self.db_path) as connection:
             self.assertEqual(database.get_schema_version(connection), 1)
             self.assertNotIn("fee_basis", self.columns(connection))
+
+    def test_schema_1_gets_every_later_column(self):
+        database.init_db(self.db_path)
+        connection = self.open()
+        for table in ("clients", "services", "appointments"):
+            with self.subTest(table):
+                self.assertIsNone(connection.execute(
+                    "SELECT created_at FROM " + table).fetchone()[0])   # not known
+
+
+class CreatedAtUpgradeTests(unittest.TestCase):
+    """Schema 2 -> 3: created_at is added to clients, services and
+    appointments, every record is kept and old records have no made-up time.
+    Temporary databases only, never data/schedryn.db."""
+
+    TABLES = ("clients", "services", "appointments")
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.db_path = os.path.join(temporary.name, "schema_2.db")
+        with database.open_connection(self.db_path) as connection:
+            with database.write_transaction(connection):
+                for statement in schema_2_statements():
+                    connection.execute(statement)
+                connection.execute("PRAGMA user_version = 2")
+                client_id = insert(connection, "clients", client_row())
+                service_id = insert(connection, "services", service_row())
+                appointment_id = insert(connection, "appointments",
+                                        appointment_row(client_id, service_id))
+                insert(connection, "transactions", transaction_row(appointment_id))
+                insert(connection, "notarial_register", notarial_row(fee_basis="Retainer"))
+        self.before = self.rows()
+
+    def rows(self):
+        with database.open_connection(self.db_path) as connection:
+            return {table: [dict(row) for row in connection.execute(
+                "SELECT * FROM " + table + " ORDER BY rowid")]
+                for table in self.TABLES + ("transactions", "notarial_register")}
+
+    def columns(self, table):
+        with database.open_connection(self.db_path) as connection:
+            return [row["name"] for row in connection.execute("PRAGMA table_info(" + table + ")")]
+
+    def version(self):
+        with database.open_connection(self.db_path) as connection:
+            return database.get_schema_version(connection)
+
+    def test_the_old_database_has_no_created_at(self):
+        self.assertEqual(self.version(), 2)
+        for table in self.TABLES:
+            self.assertNotIn("created_at", self.columns(table))
+
+    def test_upgrade_adds_created_at_and_keeps_every_record(self):
+        database.init_db(self.db_path)
+        self.assertEqual(self.version(), 3)
+        after = self.rows()
+        for table in self.TABLES:
+            with self.subTest(table):
+                self.assertEqual(self.columns(table)[-1], "created_at")
+                self.assertEqual(len(after[table]), 1)
+                row = after[table][0]
+                self.assertIsNone(row.pop("created_at"))        # never made up
+                self.assertEqual(row, self.before[table][0])
+        for table in ("transactions", "notarial_register"):  # untouched tables
+            self.assertEqual(after[table], self.before[table])
+
+    def test_upgraded_column_has_the_same_rule_as_a_new_database(self):
+        database.init_db(self.db_path)
+        with database.open_connection(self.db_path) as connection:
+            with database.write_transaction(connection):
+                insert(connection, "clients", client_row(created_at="2026-12-18 09:05:00"))
+            for bad in ("2026-12-18", "2026-12-18 9:05:00", "18/12/2026 09:05:00",
+                        "2026-02-30 09:05:00", "yesterday"):
+                with self.subTest(bad):
+                    with self.assertRaises(sqlite3.IntegrityError):
+                        insert(connection, "clients", client_row(created_at=bad))
+
+    def test_upgraded_database_passes_the_integrity_checks(self):
+        database.init_db(self.db_path)
+        with database.open_connection(self.db_path) as connection:
+            self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_the_upgrade_step_runs_only_once(self):
+        database.init_db(self.db_path)
+        with mock.patch.dict(database._UPGRADES,
+                             {3: database._UPGRADES[3] + ("THIS IS NOT SQL",)}):
+            database.init_db(self.db_path)                  # would fail if run again
+        self.assertEqual(self.version(), 3)
+
+    def test_a_failed_upgrade_changes_nothing_and_can_be_retried(self):
+        with mock.patch.dict(database._UPGRADES,
+                             {3: database._UPGRADES[3] + ("THIS IS NOT SQL",)}):
+            with self.assertRaises(sqlite3.Error):
+                database.init_db(self.db_path)
+        self.assertEqual(self.version(), 2)
+        for table in self.TABLES:                           # no column half-added
+            self.assertNotIn("created_at", self.columns(table))
+        self.assertEqual(self.rows(), self.before)
+        database.init_db(self.db_path)                      # the next start upgrades it
+        self.assertEqual(self.version(), 3)
+
+    def test_records_saved_after_the_upgrade_get_their_time(self):
+        database.init_db(self.db_path)
+        with database.open_connection(self.db_path) as connection:
+            client = client_manager.add_client(
+                connection, "Ben Reyes", "Individual", "09181234567",
+                now=datetime(2026, 12, 18, 14, 5, 9))
+        self.assertEqual(client["created_at"], "2026-12-18 14:05:09")
 
 
 # ---------------------------------------------------------------------------
